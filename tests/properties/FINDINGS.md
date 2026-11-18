@@ -191,3 +191,21 @@ public IP with the development machine.
   The User-Agent is `python-requests/2.34.2`. The bot-traffic 429 seen from
   the development machine on the same IP is consistent with an IP flag
   earned by this traffic.
+
+## Resolutions (on `proptest/fixes`)
+
+| Item | Resolution | Commit |
+| --- | --- | --- |
+| SPN2 bandwidth codes | Added to `PERMANENT_ERROR_MESSAGES` with the documented descriptions. | `64ce9be` |
+| L7, null `status_ext` | Any non-string `status_ext` reports `error:unknown`, the same as an absent one. | `9565190` |
+| Empty API option values | The parser rejects empty and whitespace-only values. | `50a01c6` |
+| Success without a usable timestamp | Reported as success, linking to `https://web.archive.org/web/<url>`. Replaces the held `fix/missing-capture-timestamp`. | `dd2e453` |
+| Stale status after resubmission | A success whose capture predates the submit is ignored, and so is an error within 5 seconds of the submit. A remembered earlier capture is reported at timeout. | `7cbc508` |
+| 429 amplification and User-Agent | 429 is removed from the urllib3 retry list. A 429 submission is re-queued with a 60-second pause. The User-Agent identifies the archiver. | `90c3db1` |
+| L4 | Cannot happen. Job IDs are SHA-1 of the URL. The xfail is removed. | discovery |
+
+The round-based property's fake client now derives job IDs as real SPN2
+does, replays the previous result for 2 seconds after a resubmit, and can
+start with a status left by an earlier run. Run against the source from
+before `7cbc508`, it fails: a URL with an earlier run's success is
+reported as success although its real outcome was a failure.

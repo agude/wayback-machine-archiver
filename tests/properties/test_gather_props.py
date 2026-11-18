@@ -107,16 +107,22 @@ def test_gather_urls_matches_the_source_union(
     email_result=st.booleans(),
     if_not_archived_within=st.one_of(
         st.none(),
-        st.text(alphabet=string.ascii_letters + string.digits + " ./=", min_size=1, max_size=20),
+        st.text(
+            alphabet=string.ascii_letters + string.digits + " ./=", min_size=1, max_size=20
+        ).filter(str.strip),
     ),
     js_behavior_timeout=st.one_of(st.none(), st.integers(min_value=0, max_value=30)),
     capture_cookie=st.one_of(
         st.none(),
-        st.text(alphabet=string.ascii_letters + string.digits + " ./=", min_size=1, max_size=20),
+        st.text(
+            alphabet=string.ascii_letters + string.digits + " ./=", min_size=1, max_size=20
+        ).filter(str.strip),
     ),
     use_user_agent=st.one_of(
         st.none(),
-        st.text(alphabet=string.ascii_letters + string.digits + " ./=", min_size=1, max_size=20),
+        st.text(
+            alphabet=string.ascii_letters + string.digits + " ./=", min_size=1, max_size=20
+        ).filter(str.strip),
     ),
 )
 def test_build_api_params_includes_every_provided_flag_value(
@@ -186,14 +192,14 @@ def test_build_api_params_includes_every_provided_flag_value(
         ("--user-agent", "use_user_agent"),
     ],
 )
-@pytest.mark.xfail(reason="Forwarding empty API option values needs a contract decision")
-@given(value=st.just(""))
-def test_empty_api_option_value_forwarding_is_explicitly_checked(
+@given(value=st.text(alphabet=" \t", max_size=3))
+def test_empty_api_option_values_are_rejected(
     option_flag: str, parameter_name: str, value: str
 ) -> None:
-    parsed_args = create_parser().parse_args([option_flag, value])
-
-    assert archiver._build_api_params(parsed_args)[parameter_name] == value
+    """An empty value would otherwise be dropped silently from the API request."""
+    del parameter_name
+    with pytest.raises(SystemExit):
+        create_parser().parse_args([option_flag, value])
 
 
 @given(rate_limit=st.integers(min_value=-1_000_000, max_value=1_000_000))

@@ -8,7 +8,9 @@ state, so it has no counters to forget to reset.
 
 from __future__ import annotations
 
+import hashlib
 import re
+import time
 from dataclasses import dataclass, field
 
 import pytest
@@ -29,7 +31,23 @@ from wayback_machine_archiver.workflow import (
 )
 
 MAX_SUBMISSION_RETRIES = 3
-SUCCESS_TIMESTAMP = "20250101123456"
+# Virtual clock start: a realistic epoch (2027-01-15), so capture timestamps
+# compare sensibly with submit times.
+CLOCK_START = 1_800_000_000.0
+# The kaon logs show stale results only within 2 seconds of a resubmit.
+STALE_REPLAY_SEC = 2
+EARLIER_CAPTURE_EPOCH = CLOCK_START - 3 * 3600
+
+
+def _stamp(epoch: float) -> str:
+    return time.strftime("%Y%m%d%H%M%S", time.gmtime(epoch))
+
+
+def _job_id(url: str) -> str:
+    """SPN2's real derivation: "spn2-" + SHA-1 of the submitted URL."""
+    return "spn2-" + hashlib.sha1(url.encode()).hexdigest()
+
+
 UNKNOWN_CODE = "error:not-a-documented-code"
 
 TRANSIENT_CODES = sorted(REQUEUE_ERRORS)
@@ -67,6 +85,8 @@ class Round:
 class UrlScript:
     url: str
     rounds: tuple[Round, ...]
+    # A status left in SPN2 by an earlier run: none, success, transient, permanent.
+    prior: str = "none"
 
     def round(self, index: int) -> Round:
         # Past the end of the script, the last round repeats.
@@ -92,8 +112,13 @@ def _effective_code(terminal: Terminal) -> str | None:
     return terminal.code
 
 
-def reference(script: UrlScript) -> Expected:
-    """Expected terminal result and call counts for one URL."""
+def reference(script: UrlScript, *, stale_success_seen: bool = False) -> Expected:
+    """Expected terminal result and call counts for one URL.
+
+    Stale statuses must not change anything, with one exception: if the first
+    job was shown an earlier run's success and then timed out, the earlier
+    capture is reported as a success.
+    """
     submit_calls = 0
     accepted = 0
     transient_seen = 0
@@ -113,6 +138,8 @@ def reference(script: UrlScript) -> Expected:
         if terminal.kind == "success":
             return Expected("success", None, submit_calls, accepted)
         if terminal.kind == "timeout":
+            if accepted == 1 and stale_success_seen:
+                return Expected("success", None, submit_calls, accepted)
             return Expected("failed", "timeout", submit_calls, accepted)
 
         code = _effective_code(terminal)
@@ -133,12 +160,15 @@ def reference(script: UrlScript) -> Expected:
 class _Job:
     url: str
     responses: tuple[tuple[str, ...], ...]
+    submitted_at: float
+    stale_row: dict[str, object] | None = None
     cursor: int = 0
 
 
 @dataclass
 class RoundScriptClient:
     scripts: dict[str, UrlScript]
+    clock: object
     poll_failures: tuple[bool, ...] = ()
     max_submit_calls: int = 300
     max_poll_calls: int = 2000
@@ -151,7 +181,9 @@ class RoundScriptClient:
     _round_index: dict[str, int] = field(default_factory=dict)
     _attempt_in_round: dict[str, int] = field(default_factory=dict)
     _jobs: dict[str, _Job] = field(default_factory=dict)
-    _next_job: int = 0
+    _last_terminal_row: dict[str, dict[str, object]] = field(default_factory=dict)
+    stale_rows_served: int = 0
+    stale_success_served: set[str] = field(default_factory=set)
 
     def submit_capture(
         self,
@@ -176,9 +208,13 @@ class RoundScriptClient:
         self._round_index[url] = self._round_index.get(url, 0) + 1
         self._attempt_in_round[url] = 0
         self.accepted_jobs[url] = self.accepted_jobs.get(url, 0) + 1
-        job_id = f"job-{self._next_job}"
-        self._next_job += 1
-        self._jobs[job_id] = _Job(url=url, responses=_responses(rnd))
+        job_id = _job_id(url)
+        stale_row = self._last_terminal_row.get(job_id) or _prior_row(
+            job_id, self.scripts[url].prior
+        )
+        self._jobs[job_id] = _Job(
+            url=url, responses=_responses(rnd), submitted_at=self.clock.now, stale_row=stale_row
+        )
         return job_id
 
     def check_status_batch(self, job_ids: list[str]) -> list[dict[str, object]]:
@@ -195,12 +231,41 @@ class RoundScriptClient:
         rows: list[dict[str, object]] = []
         for job_id in job_ids:
             job = self._jobs[job_id]
+            if job.stale_row is not None and self.clock.now - job.submitted_at <= STALE_REPLAY_SEC:
+                # SPN2 still answers with the previous job's result.
+                self.stale_rows_served += 1
+                if job.stale_row["status"] == "success":
+                    self.stale_success_served.add(job.url)
+                rows.append(job.stale_row)
+                continue
             response = job.responses[min(job.cursor, len(job.responses) - 1)]
             job.cursor += 1
-            row = _status_row(job_id, response)
+            row = _status_row(job_id, response, self.clock.now)
             if row is not None:
                 rows.append(row)
+                if row["status"] in ("success", "error"):
+                    self._last_terminal_row[job_id] = row
         return rows
+
+
+def _prior_row(job_id: str, prior: str) -> dict[str, object] | None:
+    if prior == "success":
+        return {"job_id": job_id, "status": "success", "timestamp": _stamp(EARLIER_CAPTURE_EPOCH)}
+    if prior == "transient":
+        return {
+            "job_id": job_id,
+            "status": "error",
+            "status_ext": "error:job-failed",
+            "message": "old",
+        }
+    if prior == "permanent":
+        return {
+            "job_id": job_id,
+            "status": "error",
+            "status_ext": "error:not-found",
+            "message": "old",
+        }
+    return None
 
 
 def _responses(rnd: Round) -> tuple[tuple[str, ...], ...]:
@@ -213,14 +278,14 @@ def _responses(rnd: Round) -> tuple[tuple[str, ...], ...]:
     return (*idle, ("error", terminal.code or "", terminal.message))
 
 
-def _status_row(job_id: str, response: tuple[str, ...]) -> dict[str, object] | None:
+def _status_row(job_id: str, response: tuple[str, ...], now: float) -> dict[str, object] | None:
     kind = response[0]
     if kind == "missing":
         return None
     if kind == "pending":
         return {"job_id": job_id, "status": "pending"}
     if kind == "success":
-        return {"job_id": job_id, "status": "success", "timestamp": SUCCESS_TIMESTAMP}
+        return {"job_id": job_id, "status": "success", "timestamp": _stamp(now)}
     _, code, message = response
     return {"job_id": job_id, "status": "error", "status_ext": code, "message": message}
 
@@ -261,6 +326,7 @@ def _url_scripts(draw: st.DrawFn) -> list[UrlScript]:
         UrlScript(
             url=f"https://example.test/{number}",
             rounds=tuple(draw(st.lists(_rounds, min_size=1, max_size=MAX_TRANSIENT_RETRIES + 2))),
+            prior=draw(st.sampled_from(["none", "success", "transient", "permanent"])),
         )
         for number in numbers
     ]
@@ -298,7 +364,7 @@ def _record_events(scripts: list[UrlScript], expected: dict[str, Expected]) -> N
 
 
 def _reset_clock(clock) -> None:
-    clock.now = 0.0
+    clock.now = CLOCK_START
     clock.sleeps.clear()
 
 
@@ -318,12 +384,12 @@ def test_round_scripts_match_reference_model(
     """
     _reset_clock(virtual_clock)
     monkeypatch.setattr(workflow, "MAX_PENDING_JOBS", pending_cap)
-    expected = {script.url: reference(script) for script in scripts}
-    _record_events(scripts, expected)
     event(f"pending cap: {'saturable' if pending_cap < len(scripts) else 'never full'}")
     event(f"poll failures: {sum(poll_failures)}")
 
-    client = RoundScriptClient({s.url: s for s in scripts}, poll_failures=poll_failures)
+    client = RoundScriptClient(
+        {s.url: s for s in scripts}, clock=virtual_clock, poll_failures=poll_failures
+    )
     results: list[ArchiveResult] = []
     urls = [s.url for s in scripts]
 
@@ -331,6 +397,16 @@ def test_round_scripts_match_reference_model(
         client, list(urls), rate_limit_in_sec=0, api_params={}, on_result=results.append
     )
 
+    # Which stale successes were shown depends on poll timing, so the fake
+    # client, not the script, records it.
+    expected = {
+        s.url: reference(s, stale_success_seen=s.url in client.stale_success_served)
+        for s in scripts
+    }
+    _record_events(scripts, expected)
+    event(f"stale rows served: {'yes' if client.stale_rows_served else 'no'}")
+
+    scripts_by_url = {s.url: s for s in scripts}
     # One result per URL.
     assert sorted(r.url for r in results) == sorted(urls)
     by_url = {r.url: r for r in results}
@@ -347,11 +423,23 @@ def test_round_scripts_match_reference_model(
         assert client.accepted_jobs.get(url, 0) == want.accepted_jobs, url
         assert want.submit_calls <= (MAX_TRANSIENT_RETRIES + 1) * MAX_SUBMISSION_RETRIES
         if got.status == "success":
-            assert got.archive_url == f"https://web.archive.org/web/{SUCCESS_TIMESTAMP}/{url}"
+            match = re.fullmatch(
+                rf"https://web\.archive\.org/web/(\d{{14}})/{re.escape(url)}", got.archive_url or ""
+            )
+            assert match, got.archive_url
+            if (
+                want.error_code is None
+                and url in client.stale_success_served
+                and (match.group(1) == _stamp(EARLIER_CAPTURE_EPOCH))
+            ):
+                # Only the earlier-capture fallback may report the old capture.
+                assert scripts_by_url[url].rounds[0].terminal.kind == "timeout"
+            else:
+                assert match.group(1) >= _stamp(CLOCK_START), "stale capture reported as new"
         else:
             assert got.archive_url is None
         if want.error_code == "timeout":
-            assert virtual_clock.now > JOB_TIMEOUT_SEC
+            assert virtual_clock.now > CLOCK_START + JOB_TIMEOUT_SEC
 
     assert client.max_pending_observed <= pending_cap
 
@@ -362,7 +450,9 @@ def test_poll_give_up_reports_every_url_once(scripts, lead_in, virtual_clock):
     """Hitting the consecutive poll failure limit still ends every URL exactly once."""
     _reset_clock(virtual_clock)
     failures = (False,) * lead_in + (True,) * (MAX_CONSECUTIVE_POLL_FAILURES * 50)
-    client = RoundScriptClient({s.url: s for s in scripts}, poll_failures=failures)
+    client = RoundScriptClient(
+        {s.url: s for s in scripts}, clock=virtual_clock, poll_failures=failures
+    )
     results: list[ArchiveResult] = []
     urls = [s.url for s in scripts]
     give_up_streaks: list[int] = []
