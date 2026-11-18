@@ -1,0 +1,95 @@
+# Property-testing findings
+
+Discovery started from `main` at `d8fe1e7`. The workflow, sitemap, and
+CLI suites each had a GPT-6 Luna worker at `xhigh`. All HTTP tests used
+local doubles.
+
+## Confirmed findings
+
+Each fix branch starts at `d8fe1e7`. Its regression failed against the
+original implementation and passed with the fix. Each branch passed
+`just check`.
+
+| Lead | Reproduction and observed behavior | Branch and commit |
+| --- | --- | --- |
+| L1 | A stale job receives an empty status batch or an envelope with no job ID. It stays pending indefinitely. | `fix/missing-status-timeout` · `f97f1f8` |
+| L2 | An error row has `message: null` or a numeric message. Polling raises `TypeError`. A message array containing `"RecursionError"` also incorrectly triggers a retry. | `fix/malformed-status-fields` · `1130808` |
+| L3 | A success row has no timestamp. The callback reports success with `/web/None/` in the archive URL. The fix reports `invalid_capture_timestamp` for missing or malformed timestamps. | `fix/missing-capture-timestamp` · `4a13381` |
+| L5 | An XML `<loc>` contains a padded URL. The extracted URL retains the padding. Whitespace-only locations also enter the result. | `fix/sitemap-loc-whitespace` · `186e4d0` |
+| L6 | A sitemap index references itself and is fetched six times. In the shrunk acyclic case, index A references B and C, B also references C, and C is fetched twice. | `fix/duplicate-sitemap-fetches` · `a8946d6` |
+| L2 audit | A status batch contains a non-object row or a row with a list-valued job ID. The poll raises before processing an otherwise valid row in the same batch. | `fix/malformed-status-rows` · `ec7c881` |
+| L2 audit | An error row has a non-null, non-string `status_ext`. Arrays and objects raise `TypeError`. Numbers and booleans escape into the callback where the result contract permits only string and null. | `fix/non-string-status-codes` · `459da82` |
+| W1 backoff | With a one-job cap and two URLs, the first job stays pending across two polls. The second URL cannot be submitted, yet the workflow polls with only the 0.2-second pause instead of adding the 5- and 7-second backoff waits. | `fix/back-off-at-pending-cap` · `cf3a052` |
+
+## Contract decisions
+
+- **L4, reused job IDs.** Two accepted submissions with the same job ID
+  overwrite the first pending entry. The intended behavior depends on
+  whether SPN2 guarantees a unique in-flight ID per capture and which
+  URL a shared ID represents.
+- **L7, null error codes.** An explicit `"status_ext": null` produces a
+  failed result with `error_code=None`. An absent field produces
+  `error:unknown`. Decide whether those wire representations should
+  produce the same result.
+- **Empty API option values.** The parser accepts an explicit empty
+  string for `--if-not-archived-within`, `--capture-cookie`, and
+  `--user-agent`. The API parameter builder omits all three. Decide
+  whether to reject, omit, or forward the value.
+
+## Workflow suite
+
+A single job omitted from each status response exhausted the step budget
+on poll 101 at 5,740 seconds of simulated time. A single error response
+with a null message raised `TypeError`, and a single success response
+without a timestamp produced `/web/None/`. The saturated-queue case
+reproduced with two URLs and one pending slot. Reused job IDs and null
+error codes are tracked as expected failures pending a contract decision.
+
+The suite compares callback results and submission counts with a
+per-URL reference. It also exercises a real client over mocked HTTP
+with 51 jobs pending and confirms the 50-job batch split. Its scripted
+post-capture connection error now consumes one action before raising,
+so it models a single failure.
+
+With the fixes applied in a scratch checkout, the workflow suite
+reported 14 passes and two contract xfails under the long profile. The
+reference property reached 20,000 examples and recorded each generated
+submission failure, post-capture failure, pending-poll count, transient
+response count, and final status.
+
+All four workflow mutations failed focused tests. Removing the
+no-job-ID attempt penalty exceeded the submit step budget. Removing the
+attempt reset or exhausting transient retries one response early
+prevented the fourth capture after three retries. Leaving a failed job
+in the pending set exceeded the poll step budget after duplicate
+terminal callbacks.
+
+## Sitemap suite
+
+On the discovery baseline the long profile reproduced L5 and both
+forms of L6. With the two sitemap fixes applied to a scratch checkout,
+all eight sitemap tests passed under the long profile.
+
+Both mutations failed focused tests that passed on the discovery
+baseline. Comparing the raw root tag with `sitemapindex` failed the
+namespaced round-trip test. Disabling the depth guard fetched a node at
+depth six and failed the depth-cap test.
+
+## URL gathering and CLI suite
+
+The filter, source union, API flags, rate limit, and JSONL properties each
+passed 20,000 examples. The three empty-option cases are expected
+failures pending a contract decision. The source-union reference now
+includes sitemap results only when there are sitemap inputs to process.
+
+Five representative mutations failed focused tests. The tests caught
+returning invalid URLs, ignoring the URL file, dropping a zero JavaScript
+timeout, reducing the rate limit below nine seconds, and emitting a
+`pending` JSON status.
+
+## Verification
+
+The combined CI-profile property suite reported 20 passes, seven
+reproduced baseline failures, and five contract xfails. With all
+eight fixes applied together in a scratch checkout, the combined
+CI-profile suite reported 27 passes and five contract xfails.
