@@ -157,3 +157,37 @@ called without credentials, so unknown-job behavior could not be probed.
 | `status_ext` null vs absent (L7) | The doc's error example always has a string `status_ext`; null is not mentioned. `spn.sh` matches strings only, so it treats null as absent. | Not stated; null is out of contract. |
 | Batch omits jobs or returns a non-list | The doc gives the batch request format but no response example. Issue #28 reports that an expired or made-up job ID returns `{"status": "pending"}` with that `job_id`, not an omission or error. Status results expire about one hour after capture, which matches `JOB_TIMEOUT_SEC`. | Partly settled: unknown IDs read as pending, so the timeout path is the real handler. |
 | Job IDs unique across URLs (L4) | Real job ID from issue #28: `spn2-821fda1ac277aef9973a7f9cc3468cbd784ba1e7`, which is `spn2-` plus 40 hex digits (SHA-1 length). The doc says nothing about uniqueness or about resubmitting a URL whose capture is in progress. | Not settled. A URL-derived hash would make two input strings that SPN2 normalizes to the same URL share an ID. |
+
+## Production evidence from kaon (journal 2026-11-16 18:17 to 2026-11-17 20:55)
+
+`kaon` runs the archiver from cron (`pi-cron-automation`) and shares a
+public IP with the development machine.
+
+- **L4 settled.** The job ID is `spn2-` + SHA-1 of the submitted URL
+  string: `sha1("https://alexgude.com/books/close_to_critical/")` equals
+  the logged `spn2-0a4ee317…`. Across 1,508 submissions, 838 distinct URLs
+  got 838 distinct IDs, and no ID was shared by two URLs. Two different
+  input strings cannot share a job ID except by a SHA-1 collision.
+- **New bug: stale status after resubmission.** Because the ID depends only
+  on the URL, a resubmitted URL reuses its previous job ID, and the status
+  endpoint returns the previous attempt's result. 320 of 1,403 reported
+  successes carried a capture timestamp older than the submission that
+  reported them. 39 errors arrived within 2 seconds of the submit. Example,
+  `https://alexgude.com/books/a_mote_in_shadow/`: an error at 10:52 was
+  reported again in the same second as the 14:27:00 resubmit, which burned
+  a retry. The 16:59:05 resubmit then immediately reported the 14:27:02
+  capture as its own success. Statuses persisted at least 3.5 hours,
+  longer than the documented "within 1 hour". Whether a resubmit with a
+  stale status starts a new capture is not yet known, because CDX was
+  lagging at the time of the check.
+- **429 cause.** 927 submissions failed after exhausting the session's
+  urllib3 retries on 429. Each failure is six `POST /save` requests (one
+  plus five retries). The failures are continuous across the window. Runs
+  overlap on one account: on 2026-11-17 from 12:23 to 17:45,
+  `archive-alexgude.com`, `archive-alexgude.com-second`, and
+  `archive-hfgudeart` ran at the same time. Their combined submit rate is
+  above SPN2's 7 captures per minute per account. `archive-alexgude.com`
+  took 17 hours for 399 URLs, so runs spill into the next day's schedule.
+  The User-Agent is `python-requests/2.34.2`. The bot-traffic 429 seen from
+  the development machine on the same IP is consistent with an IP flag
+  earned by this traffic.
