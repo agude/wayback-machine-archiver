@@ -8,7 +8,7 @@ from urllib.parse import parse_qs
 
 import pytest
 import requests
-from hypothesis import HealthCheck, event, given, settings
+from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from wayback_machine_archiver import workflow
@@ -65,54 +65,6 @@ def _reset_clock(clock) -> None:
 
 
 HYPOTHESIS_FIXTURE_SETTINGS = settings(suppress_health_check=[HealthCheck.function_scoped_fixture])
-
-
-def _scenario_strategy() -> st.SearchStrategy[list[UrlScenario]]:
-    @st.composite
-    def scenarios(draw: st.DrawFn) -> list[UrlScenario]:
-        numbers = draw(
-            st.lists(
-                st.integers(min_value=0, max_value=100),
-                min_size=3,
-                max_size=6,
-                unique=True,
-            )
-        )
-        generated: list[UrlScenario] = []
-        for number in numbers:
-            failure_count = draw(st.integers(min_value=0, max_value=2))
-            submit_failures = draw(
-                st.lists(
-                    st.sampled_from(["missing_job_id", "connection_error"]),
-                    min_size=failure_count,
-                    max_size=failure_count,
-                )
-            )
-            transient_responses = draw(
-                st.integers(min_value=0, max_value=MAX_TRANSIENT_RETRIES + 1)
-            )
-            post_capture_failures = draw(
-                st.lists(
-                    st.sampled_from(["missing_job_id", "connection_error"]),
-                    min_size=0,
-                    max_size=min(transient_responses, 1),
-                )
-            )
-            final_status = draw(st.sampled_from(["success", "permanent", "timeout"]))
-            pending_polls = draw(st.integers(min_value=0, max_value=3))
-            generated.append(
-                UrlScenario(
-                    url=_example_url(number),
-                    submit_failures=tuple(submit_failures),
-                    post_capture_failures=tuple(post_capture_failures),
-                    transient_responses=transient_responses,
-                    final_status=final_status,
-                    pending_polls=pending_polls,
-                )
-            )
-        return generated
-
-    return scenarios()
 
 
 @st.composite
@@ -302,79 +254,8 @@ class ScriptedSPN2Client:
         raise AssertionError(f"unknown scripted status action: {action}")
 
 
-def _expected_outcome(scenario: UrlScenario) -> tuple[str, str | None]:
-    if len(scenario.submit_failures) >= MAX_SUBMISSION_RETRIES:
-        return "failed", "submit_failed"
-    if scenario.transient_responses > MAX_TRANSIENT_RETRIES:
-        return "failed", "error:service-unavailable"
-    if scenario.final_status == "success":
-        return "success", None
-    if scenario.final_status == "timeout":
-        return "failed", "timeout"
-    return "failed", "error:not-found"
-
-
 def _result_summary(results: list[ArchiveResult]) -> dict[str, tuple[str, str | None]]:
     return {result.url: (result.status, result.error_code) for result in results}
-
-
-@HYPOTHESIS_FIXTURE_SETTINGS
-@given(scenarios=_scenario_strategy())
-def test_generated_workflows_match_reference_model(scenarios, virtual_clock):
-    """Generated per-URL scripts terminate with the reference outcome exactly once."""
-    _reset_clock(virtual_clock)
-    for scenario in scenarios:
-        event(f"submit failures: {len(scenario.submit_failures)}")
-        for failure in scenario.submit_failures:
-            event(f"submit failure type: {failure}")
-        for failure in scenario.post_capture_failures:
-            event(f"post-capture submit failure type: {failure}")
-        event(f"transient responses: {scenario.transient_responses}")
-        event(f"final status: {scenario.final_status}")
-        event(f"pending polls before terminal status: {scenario.pending_polls}")
-
-    client = ScriptedSPN2Client(scenarios)
-    results: list[ArchiveResult] = []
-    urls = [scenario.url for scenario in scenarios]
-
-    success_count, failure_count = run_archive_workflow(
-        client,
-        list(urls),
-        rate_limit_in_sec=0,
-        api_params={},
-        on_result=results.append,
-    )
-
-    assert len(results) == len(urls)
-    assert {result.url for result in results} == set(urls)
-    assert _result_summary(results) == {
-        scenario.url: _expected_outcome(scenario) for scenario in scenarios
-    }
-    assert success_count + failure_count == len(urls)
-    assert success_count == sum(result.status == "success" for result in results)
-    assert failure_count == sum(result.status == "failed" for result in results)
-
-    for result in results:
-        if result.status == "success":
-            assert result.archive_url is not None
-            assert re.fullmatch(
-                rf"https://web\.archive\.org/web/\d{{14}}/{re.escape(result.url)}",
-                result.archive_url,
-            )
-
-    for url, calls in client.submission_calls.items():
-        scenario = next(item for item in scenarios if item.url == url)
-        expected_capture_count = min(scenario.transient_responses, MAX_TRANSIENT_RETRIES) + 1
-        assert calls == (
-            len(scenario.submit_failures)
-            + len(scenario.post_capture_failures)
-            + expected_capture_count
-        )
-        assert client.accepted_captures[url] == expected_capture_count
-        assert calls <= (MAX_TRANSIENT_RETRIES + 1) * MAX_SUBMISSION_RETRIES
-        assert client.transient_statuses.get(url, 0) == scenario.transient_responses
-        assert max(expected_capture_count - 1, 0) <= MAX_TRANSIENT_RETRIES
-    assert client.max_pending_observed <= MAX_PENDING_JOBS
 
 
 def test_two_missing_job_ids_then_success(virtual_clock):

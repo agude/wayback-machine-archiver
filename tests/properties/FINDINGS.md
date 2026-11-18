@@ -21,6 +21,12 @@ original implementation and passed with the fix. Each branch passed
 | L2 audit | An error row has a non-null, non-string `status_ext`. Arrays and objects raise `TypeError`. Numbers and booleans escape into the callback where the result contract permits only string and null. | `fix/non-string-status-codes` · `459da82` |
 | W1 backoff | With a one-job cap and two URLs, the first job stays pending across two polls. The second URL cannot be submitted, yet the workflow polls with only the 0.2-second pause instead of adding the 5- and 7-second backoff waits. | `fix/back-off-at-pending-cap` · `cf3a052` |
 
+## Confirmed, no fix branch yet
+
+| Finding | Reproduction and observed behavior | Candidate fix |
+| --- | --- | --- |
+| Poll give-up counter | After five consecutive poll failures fail every pending job, `consecutive_poll_failures` stays at five. Until a poll succeeds, each job submitted afterward is failed on its first poll failure instead of its fifth. Found by `test_poll_give_up_reports_every_url_once`: four URLs, every poll fails; the first give-up follows five failed polls, the next follows one. | Reset `consecutive_poll_failures = 0` after `pending_jobs.clear()`. With that change and the seven accepted fixes, the round-based suite passes. |
+
 ## Contract decisions
 
 - **L4, reused job IDs.** Two accepted submissions with the same job ID
@@ -93,3 +99,44 @@ The combined CI-profile property suite reported 20 passes, seven
 reproduced baseline failures, and five contract xfails. With all
 eight fixes applied together in a scratch checkout, the combined
 CI-profile suite reported 27 passes and five contract xfails.
+
+## Generator revision (round-based workflow property)
+
+`test_workflow_rounds_props.py` replaces the original generated workflow
+property, which never reached three submit failures, allowed at most one
+post-capture failure, fixed the order of responses, and sampled only one
+transient and one permanent code.
+
+The new script gives each URL 1-5 capture rounds. Each round has 0-4
+submit failures (so `submit_failed` is reachable), 0-3 pending or missing
+responses, and a terminal: success, any transient code, any permanent code
+or an undocumented code, a `RecursionError` message with any code, or a
+timeout through repeated pending or missing responses. Each example also
+draws poll-failure runs shorter than the give-up limit and a pending cap of
+1-10. A second property drives every poll into failure and checks that
+each give-up follows exactly five consecutive failed polls.
+
+On unfixed discovery source, generation alone rediscovered the
+pending-cap backoff bug: two URLs, cap 1, first job pending forever,
+polled every 0.2 seconds until the step budget ran out.
+
+Mutation results with the seven accepted fixes and the candidate counter
+reset applied:
+
+| Mutation | Caught by |
+| --- | --- |
+| No-job-ID attempt reset (v4.1.0 bug) | round property |
+| Attempt counter not reset on accept | round property |
+| Submit limit off by one | round property |
+| Transient limit off by one | round property |
+| Transient error not requeued | both properties |
+| RecursionError rule removed | round property |
+| Timeout never fires | round property |
+| Poll failure counter not reset on success | round property |
+| Poll give-up off by one | give-up property |
+| Transient code dropped from `REQUEUE_ERRORS` | table consistency test only |
+| Permanent code added to `REQUEUE_ERRORS` | table consistency test only |
+
+The behavioral reference reads `REQUEUE_ERRORS`, so a code moved
+consistently between both tables would pass. Which codes are transient is
+an SPN2 contract fact; checking it needs the API documentation.
