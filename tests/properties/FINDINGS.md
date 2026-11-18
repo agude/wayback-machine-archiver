@@ -140,3 +140,20 @@ reset applied:
 The behavioral reference reads `REQUEUE_ERRORS`, so a code moved
 consistently between both tables would pass. Which codes are transient is
 an SPN2 contract fact; checking it needs the API documentation.
+
+## SPN2 contract evidence (no credentials)
+
+Sources: the official SPN2 API doc (Google Doc
+`1Nsv52MvSjbLb2PCpHlat0gkzw0EvtSgpKHu4mk0MnrA`, updated 2026-07-22), the
+CDX API, `spn.sh` (overcast07), and this repo's issue #28. The status
+endpoints, including `/save/status/system`, return HTTP 401 with
+`{"message": "You need to be logged in to use Save Page Now."}` when
+called without credentials, so unknown-job behavior could not be probed.
+
+| Assumption | Evidence | Status |
+| --- | --- | --- |
+| `timestamp` is 14 digits | The doc defines it as `YYYYMMDDHHMMSS` and every example has 14 digits. All CDX timestamps sampled have 14 digits. Only outlink timestamps can be `null`, and the archiver does not read outlinks. | Settled: 14 digits. |
+| Error code tables | Every code in `REQUEUE_ERRORS` and `PERMANENT_ERROR_MESSAGES` appears in the doc, except our synthetic `error:recursion-error`. The doc lists three codes we lack: `error:max-daily-bandwidth`, `error:max-daily-bandwidth-from-ip`, `error:max-daily-bandwidth-host`. They fall through to "unknown" and are failed as permanent with a generic message. The doc does not classify codes as transient or permanent. | Settled except classification judgment. |
+| `status_ext` null vs absent (L7) | The doc's error example always has a string `status_ext`; null is not mentioned. `spn.sh` matches strings only, so it treats null as absent. | Not stated; null is out of contract. |
+| Batch omits jobs or returns a non-list | The doc gives the batch request format but no response example. Issue #28 reports that an expired or made-up job ID returns `{"status": "pending"}` with that `job_id`, not an omission or error. Status results expire about one hour after capture, which matches `JOB_TIMEOUT_SEC`. | Partly settled: unknown IDs read as pending, so the timeout path is the real handler. |
+| Job IDs unique across URLs (L4) | Real job ID from issue #28: `spn2-821fda1ac277aef9973a7f9cc3468cbd784ba1e7`, which is `spn2-` plus 40 hex digits (SHA-1 length). The doc says nothing about uniqueness or about resubmitting a URL whose capture is in progress. | Not settled. A URL-derived hash would make two input strings that SPN2 normalizes to the same URL share an ID. |
