@@ -28,7 +28,11 @@ type-check:
 
 # Run tests
 test *args:
-    uv run pytest -vv {{ args }}
+    uv run pytest -vv --ignore=tests/properties {{ args }}
+
+# Run property tests with the long Hypothesis profile
+proptest *args:
+    HYPOTHESIS_PROFILE=long uv run pytest tests/properties --no-cov {{ args }}
 
 # Everything CI runs
 check: lint type-check test

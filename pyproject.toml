@@ -43,6 +43,7 @@ archiver = "wayback_machine_archiver.archiver:main"
 
 [dependency-groups]
 dev = [
+    "hypothesis",
     "pytest>=8.0",
     "pytest-cov>=6.0",
     "requests-mock",
