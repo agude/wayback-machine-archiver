@@ -34,7 +34,7 @@ cd wayback-machine-archiver
 pip install .
 ```
 
-All dependencies are handled automatically. Archiver supports Python 3.8+.
+All dependencies are handled automatically. Archiver supports Python 3.10+.
 
 ## Usage
 
@@ -80,6 +80,27 @@ archiver https://alexgude.com --capture-screenshot --if-not-archived-within 10d
 archiver --sitemaps https://alexgude.com/sitemaps.xml --archive-sitemap-also
 ```
 
+### Saving Results
+
+`--json` writes one JSON line to stdout for each URL when the URL finishes:
+on success, on a permanent error, or when it times out or runs out of
+retries. A URL that is retried and then succeeds produces one line. Logs go
+to stderr by default, so redirect stdout to keep the results:
+
+```bash
+archiver --json --sitemaps https://alexgude.com/sitemap.xml > results.jsonl
+```
+
+Use `>>` instead of `>` to append to the file across runs. For CSV, convert
+the lines with [jq](https://jqlang.org/):
+
+```bash
+archiver --json --log WARNING URLS | jq -r '[.url, .archive_url // ""] | @csv' >> archived_urls.csv
+```
+
+`//` is jq's alternative operator: without it, a missing archive URL is
+written as the string `null`.
+
 ## Authentication (Required)
 
 As of version 3.0.0, this tool requires authentication with the Internet
@@ -113,17 +134,13 @@ with `archiver --help`:
 usage: archiver [-h] [--version] [--file FILE]
                 [--sitemaps SITEMAPS [SITEMAPS ...]]
                 [--log {DEBUG,INFO,WARNING,ERROR,CRITICAL}]
-                [--log-to-file LOG_FILE]
-                [--archive-sitemap-also]
-                [--rate-limit-wait RATE_LIMIT_IN_SEC]
-                [--random-order] [--capture-all]
-                [--capture-outlinks] [--capture-screenshot]
-                [--delay-wb-availability] [--force-get]
-                [--skip-first-archive] [--email-result]
-                [--if-not-archived-within <timedelta>]
-                [--js-behavior-timeout <seconds>]
-                [--capture-cookie <cookie>]
-                [--user-agent <string>]
+                [--log-to-file LOG_FILE] [--archive-sitemap-also]
+                [--rate-limit-wait RATE_LIMIT_IN_SEC] [--random-order]
+                [--capture-all] [--capture-outlinks] [--capture-screenshot]
+                [--delay-wb-availability] [--force-get] [--skip-first-archive]
+                [--email-result] [--if-not-archived-within <timedelta>]
+                [--js-behavior-timeout <seconds>] [--capture-cookie <cookie>]
+                [--user-agent <string>] [--json]
                 [urls ...]
 
 A script to backup a web pages with Internet Archive
@@ -141,8 +158,8 @@ options:
                         to archive. Local paths must be prefixed with
                         'file://'.
   --log {DEBUG,INFO,WARNING,ERROR,CRITICAL}
-                        Sets the logging level. Defaults to WARNING
-                        (case-insensitive).
+                        Sets the logging level. Defaults to WARNING (case-
+                        insensitive).
   --log-to-file LOG_FILE
                         Redirects logs to a specified file instead of the
                         console.
@@ -150,8 +167,9 @@ options:
                         Submits the URL of the sitemap itself to be archived.
   --rate-limit-wait RATE_LIMIT_IN_SEC
                         Specifies the number of seconds to wait between
-                        submissions. A minimum of 5 seconds is enforced for
-                        authenticated users. Defaults to 15.
+                        submissions. A minimum of 9 seconds is enforced to
+                        stay within the API's 7 captures/minute limit.
+                        Defaults to 15.
   --random-order        Randomizes the order of pages before archiving.
 
 SPN2 API Options:
@@ -186,6 +204,14 @@ SPN2 API Options:
   --user-agent <string>
                         Uses a custom HTTP User-Agent value when capturing the
                         target page.
+
+Output Options:
+  Control the format and destination of results.
+
+  --json                Emits one JSONL line to stdout per URL result. Logs
+                        are written to stderr and can be suppressed with --log
+                        WARNING. Pipe to a file for persistence: archiver
+                        --json ... > results.jsonl
 ```
 
 ## Setting Up a `Sitemap.xml` for Github Pages

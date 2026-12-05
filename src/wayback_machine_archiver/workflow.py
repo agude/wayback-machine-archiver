@@ -19,6 +19,11 @@ class ArchiveResult:
     job_id: str | None
 
 
+# Called exactly once per URL, when the URL reaches a terminal state: success,
+# permanent error, exhausted transient retries, timeout, failed submission, or
+# repeated poll failures.
+# Never called when a URL is re-queued, so a URL that fails transiently and
+# then succeeds produces one success result.
 ResultCallback = Callable[[ArchiveResult], None]
 
 
