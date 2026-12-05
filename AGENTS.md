@@ -41,14 +41,10 @@ Layered, in `src/wayback_machine_archiver/`:
 
 ### Input and output
 
-The tool writes no files of its own. It reads URLs from positional
-arguments, `--file` (one URL per line), and sitemaps (local sitemaps need the
-`file://` prefix), and reads credentials from `.env` or the environment.
-All human-readable output goes through `logging` to stderr; the package has
-no `print()` calls. Stdout carries only the `--json` JSONL records, so
-anything else written to stdout corrupts that stream. The shell owns
-redirection: `> results.jsonl` creates a results file and `>> results.jsonl`
-appends across runs.
+The tool writes no files. It reads URLs from arguments, `--file`, and
+sitemaps (local sitemaps need the `file://` prefix), and credentials from
+`.env` or the environment. Logs go through `logging` to stderr. Stdout
+carries only the `--json` records; write nothing else to it.
 
 ### Workflow pattern
 
@@ -68,23 +64,16 @@ The classifications live in `workflow.py` as `REQUEUE_ERRORS` and
 single source of it: hatchling reads it at build time and the CLI prints it
 for `--version`. Nothing else stores the version.
 
-`release.yml` runs only when a GitHub release is published. Pushing a tag or
-saving a draft release does not trigger it. The workflow runs CI, verifies
-that the tag matches `__version__`, then publishes to PyPI through trusted
-publishing. A tag that disagrees fails the release job by design.
+`release.yml` runs only when a GitHub release is published; a pushed tag or
+a draft does not trigger it. It runs CI, fails if the tag disagrees with
+`__version__`, then publishes to PyPI through trusted publishing.
 
-To release:
-
-1. Bump `__version__` and commit.
-2. Push `main` and wait for CI to pass.
-3. Tag `vX.Y.Z` and push the tag.
-4. Publish the release: `gh release create vX.Y.Z --verify-tag`, with notes
-   the maintainer has approved.
-
-Release notes use the title `vX.Y.Z: <summary>`. The body opens with a
-one-paragraph summary, then uses only the sections the release needs, such as
-`## Breaking Changes`, `## Security Fixes`, `## Fixes`, and
-`## Other Changes`. Write concise bullets and put library names in backticks.
+To release, bump `__version__` and commit, push `main` and wait for CI, tag
+`vX.Y.Z` and push the tag, then run `gh release create vX.Y.Z --verify-tag`
+with notes the maintainer approved. Title the notes `vX.Y.Z: <summary>`. Open
+with a one-paragraph summary, then use only the sections needed, such as
+`## Breaking Changes`, `## Security Fixes`, `## Fixes`, and `## Other Changes`.
+Write concise bullets and put library names in backticks.
 
 ## Testing notes
 
@@ -100,24 +89,18 @@ endpoint briefly replays the previous job's result. A virtual clock
 (`conftest.py`) replaces `time.time` and `time.sleep`. Select the profile with
 `HYPOTHESIS_PROFILE` (`ci`, the default, or `long`).
 
-The property tests run without live SPN2 requests. They assert the following
-properties, beyond each URL's final outcome:
+The property tests make no live SPN2 requests. Assertions on final outcomes
+alone missed real bugs, so they also assert:
 
-- **Progress and timing.** The workflow model asserts progress, timeouts, and
-  polling cadence on the virtual clock. Assertions on outcomes alone missed
-  unbounded waiting on jobs omitted from a status batch and a saturated queue
-  that polled every 0.2 seconds.
-- **Retry boundaries.** Generated histories must cross the retry limits:
-  submission exhaustion, alternating pending and missing statuses, and
-  consecutive poll failures. A generator that drew at most two failures
-  against a limit of three never reached submission exhaustion.
-- **Fetch counts.** Sitemap graphs include padded `<loc>` values, cycles, and
-  children shared between indexes. Assert one fetch per distinct reachable
-  sitemap separately from the URL results: deduplicated results hid repeated
-  index downloads.
-- **Malformed responses.** Cover status rows that are not objects, non-string
-  fields, null and absent `status_ext`, and successes without a 14-digit
-  timestamp.
+- Progress, timeouts, and polling cadence on the virtual clock (outcome
+  checks missed unbounded waits on jobs omitted from a status batch and
+  0.2-second polling with a saturated queue).
+- Histories that cross every retry limit: submission exhaustion, alternating
+  pending and missing statuses, and consecutive poll failures.
+- One fetch per distinct reachable sitemap, separately from the URL results,
+  over graphs with padded `<loc>` values, cycles, and shared children.
+- Survival of malformed status rows: non-objects, non-string fields, null and
+  absent `status_ext`, and successes without a 14-digit timestamp.
 
 Add a standalone regression test for each bug a property finds.
 
