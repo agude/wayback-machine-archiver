@@ -71,8 +71,9 @@ a draft does not trigger it. It runs CI, fails if the tag disagrees with
 To release, bump `__version__` and commit, push `main` and wait for CI, tag
 `vX.Y.Z` and push the tag, then run `gh release create vX.Y.Z --verify-tag`
 with notes the maintainer approved. Title the notes `vX.Y.Z: <summary>`. Open
-with a one-paragraph summary, then use only the sections needed, such as
-`## Breaking Changes`, `## Security Fixes`, `## Fixes`, and `## Other Changes`.
+with `## Release Notes:` and a one-paragraph summary, then use only the
+sections needed, such as `## Breaking Changes`, `## Security Fixes`,
+`## Fixes`, and `## Other Changes` (the v4.1.1 style).
 Write concise bullets and put library names in backticks.
 
 ## Testing notes
