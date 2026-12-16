@@ -45,10 +45,17 @@ Layered, in `src/wayback_machine_archiver/`:
 
 Interleaved submit-and-poll:
 
-1. Submit a URL, receive a `job_id`.
+1. Submit a URL, receive a `job_id`, while fewer than `MAX_PENDING_JOBS`
+   jobs are pending and no submission cooldown is active.
 2. Poll pending jobs in batches.
 3. Re-queue transient errors, subject to retry limits.
 4. Mark permanent errors as failed.
+
+An HTTP 429 on submission re-queues the URL and starts a
+`SubmissionCooldown` for the `Retry-After` period (at least
+`RATE_LIMITED_COOLDOWN_SEC`, no cap). Polling continues during the
+cooldown; with nothing pending, the loop sleeps until the cooldown ends.
+`run_archive_workflow` queues a copy of its input list.
 
 The classifications live in `workflow.py` as `TRANSIENT_ERROR_MESSAGES` and
 `PERMANENT_ERROR_MESSAGES`.

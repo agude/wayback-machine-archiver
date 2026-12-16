@@ -110,6 +110,15 @@ The archiver removes duplicate URLs and submits the rest in sorted order, so
 repeated runs over the same input submit URLs in the same sequence. Pass
 `--random-order` to shuffle them instead.
 
+## Rate Limiting
+
+When SPN2 answers a submission with HTTP 429, the archiver stops submitting
+for the time the `Retry-After` header requests, or 60 seconds if the header
+is absent or shorter. The wait has no upper limit. Jobs already submitted
+keep being checked during the wait, and the rate-limited URL is submitted
+again afterward. A 429 counts as one of the URL's three submission attempts;
+a URL that fails all three is reported as `submit_failed`.
+
 ## Exit Status
 
 The archiver exits with status 0 when every requested source was read and
