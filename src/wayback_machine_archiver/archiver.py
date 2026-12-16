@@ -6,6 +6,7 @@ import random
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import urlparse
 
 import requests
@@ -136,9 +137,17 @@ def _build_api_params(args: argparse.Namespace) -> dict[str, str | int]:
     return api_params
 
 
-def _gather_urls(args: argparse.Namespace) -> set[str]:
+class GatheredUrls(NamedTuple):
+    """URLs from every source, and how many requested sources failed."""
+
+    urls: set[str]
+    failed_sources: int
+
+
+def _gather_urls(args: argparse.Namespace) -> GatheredUrls:
     """Collect URLs from all sources (CLI, sitemaps, file)."""
     urls: set[str] = set()
+    failed_sources = 0
     logging.info("Gathering URLs to archive...")
 
     if args.urls:
@@ -148,20 +157,31 @@ def _gather_urls(args: argparse.Namespace) -> set[str]:
     if args.sitemaps:
         session = _create_session_with_retries()
         logging.info("Processing %d sitemap(s)...", len(args.sitemaps))
-        sitemap_urls = process_sitemaps(args.sitemaps, session)
-        logging.info("Found %d URLs from sitemaps.", len(sitemap_urls))
-        urls.update(sitemap_urls)
+        sitemap_scan = process_sitemaps(args.sitemaps, session)
+        logging.info("Found %d URLs from sitemaps.", len(sitemap_scan.urls))
+        urls.update(sitemap_scan.urls)
+        failed_sources += sitemap_scan.failed_sources
         if args.archive_sitemap:
             remote_sitemaps = {s for s in args.sitemaps if not s.startswith("file://")}
             urls.update(remote_sitemaps)
 
     if args.file:
-        with Path(args.file).open() as f:
-            urls_from_file = {line.strip() for line in f if line.strip()}
+        try:
+            urls_from_file = _read_url_file(args.file)
+        except (OSError, UnicodeDecodeError) as e:
+            failed_sources += 1
+            logging.error("Could not read URL file '%s': %s. Skipping.", args.file, e)
+        else:
             logging.info("Found %d URLs from file: %s", len(urls_from_file), args.file)
             urls.update(urls_from_file)
 
-    return urls
+    return GatheredUrls(urls, failed_sources)
+
+
+def _read_url_file(path: str) -> set[str]:
+    """Read one URL per line, ignoring blank lines."""
+    with Path(path).open(encoding="utf-8") as f:
+        return {line.strip() for line in f if line.strip()}
 
 
 def _filter_valid_urls(urls: set[str]) -> set[str]:
@@ -219,12 +239,19 @@ def main() -> None:
         # Names only: values such as --capture-cookie are secrets.
         logging.info("Using SPN2 API options: %s", ", ".join(sorted(api_params)))
 
-    urls_to_archive = _gather_urls(args)
-    urls_to_archive = _filter_valid_urls(urls_to_archive)
+    gathered = _gather_urls(args)
+    if gathered.failed_sources:
+        logging.error(
+            "%d input source(s) failed. Archiving the URLs that were found, then exiting with status 1.",
+            gathered.failed_sources,
+        )
+    urls_to_archive = _filter_valid_urls(gathered.urls)
 
     urls_to_process: list[str] = list(urls_to_archive)
     if not urls_to_process:
         logging.warning("No unique URLs found to archive. Exiting.")
+        if gathered.failed_sources:
+            sys.exit(1)
         return
 
     logging.info("Found a total of %d unique URLs to archive.", len(urls_to_process))
@@ -246,7 +273,7 @@ def main() -> None:
         os.close(devnull)
         sys.exit(1)
 
-    if failure_count > 0:
+    if failure_count > 0 or gathered.failed_sources > 0:
         sys.exit(1)
 
 

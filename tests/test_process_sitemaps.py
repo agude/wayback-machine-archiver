@@ -7,7 +7,7 @@ import pytest
 import requests
 
 from wayback_machine_archiver import sitemaps
-from wayback_machine_archiver.sitemaps import LOCAL_PREFIX, process_sitemaps
+from wayback_machine_archiver.sitemaps import LOCAL_PREFIX, SitemapScan, process_sitemaps
 
 # Test data
 VALID_SITEMAP_XML = """<?xml version="1.0" encoding="UTF-8"?>
@@ -31,7 +31,7 @@ def test_process_sitemaps_with_remote_sitemap(requests_mock, session):
     url = "https://example.com/sitemap.xml"
     requests_mock.get(url, content=VALID_SITEMAP_XML.encode("UTF-8"))
 
-    result = process_sitemaps([url], session)
+    result = process_sitemaps([url], session).urls
 
     assert result == {"https://example.com/page1", "https://example.com/page2"}
 
@@ -42,7 +42,7 @@ def test_process_sitemaps_with_local_sitemap(session, tmp_path):
     file.write_bytes(VALID_SITEMAP_XML.encode("UTF-8"))
     local_path = f"{LOCAL_PREFIX}{file}"
 
-    result = process_sitemaps([local_path], session)
+    result = process_sitemaps([local_path], session).urls
 
     assert result == {"https://example.com/page1", "https://example.com/page2"}
 
@@ -63,7 +63,7 @@ def test_process_sitemaps_combines_multiple_sources(requests_mock, session, tmp_
     file.write_bytes(local_sitemap.encode("UTF-8"))
     local_path = f"{LOCAL_PREFIX}{file}"
 
-    result = process_sitemaps([remote_url, local_path], session)
+    result = process_sitemaps([remote_url, local_path], session).urls
 
     assert result == {
         "https://example.com/page1",
@@ -80,7 +80,7 @@ def test_process_sitemaps_handles_xml_parse_error(requests_mock, session, caplog
     with caplog.at_level(logging.ERROR):
         result = process_sitemaps([url], session)
 
-    assert result == set()
+    assert result == SitemapScan(set(), 1)
     assert "not valid XML" in caplog.text
 
 
@@ -96,13 +96,13 @@ def test_process_sitemaps_handles_network_error(requests_mock, session, caplog):
         result = process_sitemaps([bad_url, good_url], session)
 
     # Should still get URLs from the good sitemap
-    assert result == {"https://example.com/page1", "https://example.com/page2"}
+    assert result == SitemapScan({"https://example.com/page1", "https://example.com/page2"}, 1)
     assert "An error occurred" in caplog.text
 
 
 def test_process_sitemaps_empty_list(session):
     """Verify that an empty sitemap list returns an empty set."""
-    result = process_sitemaps([], session)
+    result = process_sitemaps([], session).urls
 
     assert result == set()
 
@@ -126,7 +126,7 @@ def test_process_sitemaps_recurses_into_sitemap_index(requests_mock, session):
     requests_mock.get(index_url, content=index_xml.encode("UTF-8"))
     requests_mock.get(child_url, content=child_xml.encode("UTF-8"))
 
-    result = process_sitemaps([index_url], session)
+    result = process_sitemaps([index_url], session).urls
 
     assert result == {"https://example.com/deep-page"}
     assert requests_mock.call_count == 2
@@ -148,7 +148,7 @@ def test_process_sitemaps_respects_depth_limit(requests_mock, session, caplog):
         requests_mock.get(urls[i], content=xml.encode("UTF-8"))
 
     with caplog.at_level(logging.WARNING):
-        result = process_sitemaps([urls[0]], session)
+        result = process_sitemaps([urls[0]], session).urls
 
     assert result == set()
     assert "depth limit" in caplog.text
@@ -161,7 +161,7 @@ def test_process_sitemaps_fetches_cyclic_index_once(requests_mock, session):
         text=f"<sitemapindex><sitemap><loc>{url}</loc></sitemap></sitemapindex>",
     )
 
-    assert process_sitemaps([url], session) == set()
+    assert process_sitemaps([url], session).urls == set()
     assert requests_mock.call_count == 1
 
 
@@ -196,7 +196,7 @@ def test_remote_index_cannot_select_local_child(requests_mock, session, secret_s
     with patch.object(
         sitemaps, "load_local_sitemap", wraps=sitemaps.load_local_sitemap
     ) as local_read:
-        result = process_sitemaps([index_url], session)
+        result = process_sitemaps([index_url], session).urls
 
     assert result == {"https://example.com/good"}
     local_read.assert_not_called()
@@ -210,7 +210,7 @@ def test_remote_index_reached_from_local_root_cannot_select_local_child(
     root.write_bytes(_index_xml(remote_index))
     requests_mock.get(remote_index, content=_index_xml(secret_sitemap))
 
-    result = process_sitemaps([f"{LOCAL_PREFIX}{root}"], session)
+    result = process_sitemaps([f"{LOCAL_PREFIX}{root}"], session).urls
 
     assert result == set()
 
@@ -220,7 +220,7 @@ def test_rejected_local_child_does_not_block_explicit_root(requests_mock, sessio
     index_url = "https://example.com/index.xml"
     requests_mock.get(index_url, content=_index_xml(secret_sitemap))
 
-    result = process_sitemaps([index_url, secret_sitemap], session)
+    result = process_sitemaps([index_url, secret_sitemap], session).urls
 
     assert result == {"https://example.com/from-local-file"}
 
@@ -229,6 +229,6 @@ def test_local_index_may_select_local_child(session, secret_sitemap, tmp_path):
     root = tmp_path / "root.xml"
     root.write_bytes(_index_xml(secret_sitemap))
 
-    result = process_sitemaps([f"{LOCAL_PREFIX}{root}"], session)
+    result = process_sitemaps([f"{LOCAL_PREFIX}{root}"], session).urls
 
     assert result == {"https://example.com/from-local-file"}

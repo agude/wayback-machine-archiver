@@ -104,6 +104,17 @@ If you run the script without credentials, it will exit with an error message.
 The script will automatically detect this file (or the equivalent environment
 variables) and use the authenticated API.
 
+## Exit Status
+
+The archiver exits with status 0 when every requested source was read and
+every URL was archived, including a run whose sitemaps are valid but empty.
+
+It exits with status 1 when any URL fails to archive or any requested input
+source fails: a missing `--file`, or a sitemap that cannot be downloaded,
+read, or parsed. A failed source does not stop the run. The archiver still
+archives the URLs from the sources that worked, then exits with status 1.
+Source errors go to the log, never to `--json` output.
+
 ## Help
 
 For a full list of command-line flags, Archiver has built-in help displayed

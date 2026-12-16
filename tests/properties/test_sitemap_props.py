@@ -209,7 +209,7 @@ def _assert_sitemap_graph_matches_reference(nodes: tuple[SitemapNode, ...]) -> N
         patch.object(sitemaps.logging, "warning"),
         requests.Session() as session,
     ):
-        actual_urls = process_sitemaps([node_urls[0]], session)
+        actual_urls = process_sitemaps([node_urls[0]], session).urls
 
     assert actual_urls == expected_urls
     assert fetch_counts == Counter(expected_fetches)
@@ -252,7 +252,7 @@ def test_failed_sitemap_does_not_discard_successful_siblings(
         return good_sitemap
 
     with patch.object(sitemaps, "_fetch_sitemap_bytes", fake_fetch), requests.Session() as session:
-        actual_urls = process_sitemaps([index_url], session)
+        actual_urls = process_sitemaps([index_url], session).urls
 
     assert actual_urls == {"https://example.test/page"}
 
@@ -277,7 +277,7 @@ def test_depth_cap_does_not_fetch_children_beyond_limit() -> None:
         return xml_by_url[sitemap_url]
 
     with patch.object(sitemaps, "_fetch_sitemap_bytes", fake_fetch), requests.Session() as session:
-        actual_urls = process_sitemaps([node_urls[0]], session)
+        actual_urls = process_sitemaps([node_urls[0]], session).urls
 
     assert fetched_urls == list(node_urls[:-1])
     assert actual_urls == set()

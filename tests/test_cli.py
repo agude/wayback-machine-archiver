@@ -8,6 +8,7 @@ import pytest
 
 from wayback_machine_archiver.archiver import _is_valid_url, main
 from wayback_machine_archiver.cli import create_parser
+from wayback_machine_archiver.sitemaps import SitemapScan
 
 # Test constants
 DUMMY_CREDENTIALS = "dummy_key"
@@ -51,7 +52,9 @@ def mock_no_credentials(monkeypatch):
     "input_level, expected_level",
     [("info", "INFO"), ("DEBUG", "DEBUG")],
 )
-@mock.patch("wayback_machine_archiver.archiver.process_sitemaps", return_value=set())
+@mock.patch(
+    "wayback_machine_archiver.archiver.process_sitemaps", return_value=SitemapScan(set(), 0)
+)
 @mock.patch("wayback_machine_archiver.archiver.run_archive_workflow", return_value=(0, 0))
 @mock.patch("wayback_machine_archiver.archiver.logging.basicConfig")
 def test_log_level(
@@ -74,7 +77,9 @@ def test_log_level(
     )
 
 
-@mock.patch("wayback_machine_archiver.archiver.process_sitemaps", return_value=set())
+@mock.patch(
+    "wayback_machine_archiver.archiver.process_sitemaps", return_value=SitemapScan(set(), 0)
+)
 @mock.patch("wayback_machine_archiver.archiver.run_archive_workflow", return_value=(0, 0))
 @mock.patch("wayback_machine_archiver.archiver.logging.basicConfig")
 def test_log_to_file(mock_basic_config, mock_workflow, mock_sitemaps, cli_args, mock_credentials):
@@ -126,7 +131,9 @@ def test_log_to_file_prints_a_deprecation_warning_on_stderr(
     "user_input, expected_wait",
     [(2, 9), (10, 10)],
 )
-@mock.patch("wayback_machine_archiver.archiver.process_sitemaps", return_value=set())
+@mock.patch(
+    "wayback_machine_archiver.archiver.process_sitemaps", return_value=SitemapScan(set(), 0)
+)
 @mock.patch("wayback_machine_archiver.archiver.run_archive_workflow", return_value=(0, 0))
 def test_rate_limit_override(
     mock_workflow, mock_sitemaps, user_input, expected_wait, cli_args, mock_credentials
@@ -265,7 +272,9 @@ def test_is_valid_url(url, expected):
     assert _is_valid_url(url) == expected
 
 
-@mock.patch("wayback_machine_archiver.archiver.process_sitemaps", return_value=set())
+@mock.patch(
+    "wayback_machine_archiver.archiver.process_sitemaps", return_value=SitemapScan(set(), 0)
+)
 @mock.patch("wayback_machine_archiver.archiver.run_archive_workflow", return_value=(0, 0))
 def test_invalid_urls_are_filtered_with_warning(
     mock_workflow, mock_sitemaps, cli_args, mock_credentials, caplog

@@ -14,6 +14,7 @@ from hypothesis import strategies as st
 
 from wayback_machine_archiver import archiver
 from wayback_machine_archiver.cli import create_parser
+from wayback_machine_archiver.sitemaps import SitemapScan
 from wayback_machine_archiver.workflow import ArchiveResult
 
 
@@ -92,9 +93,9 @@ def test_gather_urls_matches_the_source_union(
 
     with (
         mock.patch.object(archiver, "_create_session_with_retries", return_value=object()),
-        mock.patch.object(archiver, "process_sitemaps", return_value=sitemap_urls),
+        mock.patch.object(archiver, "process_sitemaps", return_value=SitemapScan(sitemap_urls, 0)),
     ):
-        assert archiver._gather_urls(args) == expected_urls
+        assert archiver._gather_urls(args) == archiver.GatheredUrls(expected_urls, 0)
 
 
 @given(

@@ -2,17 +2,26 @@ import logging
 import re
 from collections import deque
 from pathlib import Path
+from typing import NamedTuple
 from xml.etree.ElementTree import Element, ParseError
 
 import defusedxml.ElementTree as ET
 import requests
+from defusedxml import DefusedXmlException
 
 from . import REQUEST_TIMEOUT
 
 LOCAL_PREFIX = "file://"
 MAX_SITEMAP_INDEX_DEPTH = 5
 
-__all__ = ["LOCAL_PREFIX", "process_sitemaps"]
+__all__ = ["LOCAL_PREFIX", "SitemapScan", "process_sitemaps"]
+
+
+class SitemapScan(NamedTuple):
+    """Page URLs found, and how many sitemaps could not be read or parsed."""
+
+    urls: set[str]
+    failed_sources: int
 
 
 def get_namespace(element: Element) -> str:
@@ -99,13 +108,15 @@ def _allowed_children(parent_url: str, child_urls: set[str]) -> set[str]:
 def process_sitemaps(
     sitemap_urls: list[str],
     session: requests.Session,
-) -> set[str]:
+) -> SitemapScan:
     """
-    Given a list of sitemap URLs, downloads/loads them and returns a set of all unique URLs found.
+    Given a list of sitemap URLs, downloads/loads them and returns all unique page URLs found.
     Recurses into sitemap index files up to MAX_SITEMAP_INDEX_DEPTH levels.
     Local roots are allowed; only a local index may name a local child.
+    A sitemap that fails is logged and counted; its siblings are still processed.
     """
     all_urls: set[str] = set()
+    failed_sources = 0
     visited: set[str] = set()
     queue: deque[tuple[str, int]] = deque((url, 0) for url in sitemap_urls)
 
@@ -136,14 +147,23 @@ def process_sitemaps(
                     )
                     queue.extend((url, depth + 1) for url in child_sitemaps)
         except ParseError:
+            failed_sources += 1
             logging.error(
                 "Failed to parse sitemap from '%s'. The content is not valid XML. Please ensure the URL points directly to a sitemap.xml file. Skipping this sitemap.",
                 sitemap_url,
             )
+        except DefusedXmlException as e:
+            failed_sources += 1
+            logging.error(
+                "Rejected sitemap '%s': it uses a forbidden XML feature (%s). Skipping.",
+                sitemap_url,
+                e,
+            )
         except (requests.exceptions.RequestException, OSError) as e:
+            failed_sources += 1
             logging.error(
                 "An error occurred while processing sitemap '%s': %s. Skipping.",
                 sitemap_url,
                 e,
             )
-    return all_urls
+    return SitemapScan(all_urls, failed_sources)

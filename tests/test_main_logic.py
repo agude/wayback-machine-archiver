@@ -13,6 +13,7 @@ import pytest
 from wayback_machine_archiver import workflow
 from wayback_machine_archiver.archiver import _write_json_result, main
 from wayback_machine_archiver.clients import SPN2Client
+from wayback_machine_archiver.sitemaps import SitemapScan
 from wayback_machine_archiver.workflow import _NOOP_CALLBACK, ArchiveResult
 
 
@@ -57,7 +58,9 @@ def mock_credentials(monkeypatch):
 # --- Tests for URL gathering and shuffling ---
 
 
-@mock.patch("wayback_machine_archiver.archiver.process_sitemaps", return_value=set())
+@mock.patch(
+    "wayback_machine_archiver.archiver.process_sitemaps", return_value=SitemapScan(set(), 0)
+)
 @mock.patch("wayback_machine_archiver.archiver.run_archive_workflow", return_value=(0, 0))
 @mock.patch("wayback_machine_archiver.archiver.random.shuffle")
 def test_random_order_flag_shuffles_urls(
@@ -73,7 +76,9 @@ def test_random_order_flag_shuffles_urls(
     assert set(passed_urls) == set(urls_to_archive)
 
 
-@mock.patch("wayback_machine_archiver.archiver.process_sitemaps", return_value=set())
+@mock.patch(
+    "wayback_machine_archiver.archiver.process_sitemaps", return_value=SitemapScan(set(), 0)
+)
 @mock.patch("wayback_machine_archiver.archiver.run_archive_workflow", return_value=(0, 0))
 @mock.patch("wayback_machine_archiver.archiver.random.shuffle")
 def test_default_order_does_not_shuffle(
@@ -89,7 +94,9 @@ def test_default_order_does_not_shuffle(
     assert set(passed_urls) == set(urls_to_archive)
 
 
-@mock.patch("wayback_machine_archiver.archiver.process_sitemaps", return_value=set())
+@mock.patch(
+    "wayback_machine_archiver.archiver.process_sitemaps", return_value=SitemapScan(set(), 0)
+)
 @mock.patch("wayback_machine_archiver.archiver.run_archive_workflow", return_value=(0, 0))
 def test_main_builds_and_passes_api_params(
     mock_workflow, mock_sitemaps, cli_args, mock_credentials
@@ -126,7 +133,9 @@ def test_main_builds_and_passes_api_params(
 # --- Tests for exit codes ---
 
 
-@mock.patch("wayback_machine_archiver.archiver.process_sitemaps", return_value=set())
+@mock.patch(
+    "wayback_machine_archiver.archiver.process_sitemaps", return_value=SitemapScan(set(), 0)
+)
 @mock.patch("wayback_machine_archiver.archiver.run_archive_workflow", return_value=(0, 3))
 def test_main_exits_with_code_1_on_failures(
     mock_workflow, mock_sitemaps, cli_args, mock_credentials
@@ -138,7 +147,9 @@ def test_main_exits_with_code_1_on_failures(
     assert exc_info.value.code == 1
 
 
-@mock.patch("wayback_machine_archiver.archiver.process_sitemaps", return_value=set())
+@mock.patch(
+    "wayback_machine_archiver.archiver.process_sitemaps", return_value=SitemapScan(set(), 0)
+)
 @mock.patch("wayback_machine_archiver.archiver.run_archive_workflow", return_value=(5, 0))
 def test_main_exits_cleanly_on_success(mock_workflow, mock_sitemaps, cli_args, mock_credentials):
     """Verify that main() exits normally (no SystemExit) when all captures succeed."""
@@ -309,7 +320,7 @@ def test_capture_cookie_reaches_post_body_but_not_logs(
 )
 @mock.patch(
     "wayback_machine_archiver.archiver.process_sitemaps",
-    return_value={EXTRACTED_PAGE_URL},
+    return_value=SitemapScan({EXTRACTED_PAGE_URL}, 0),
 )
 @mock.patch("wayback_machine_archiver.archiver.run_archive_workflow", return_value=(0, 0))
 def test_archive_sitemap_also_behavior(
@@ -339,7 +350,9 @@ def test_archive_sitemap_also_behavior(
 # --- Tests for --json output ---
 
 
-@mock.patch("wayback_machine_archiver.archiver.process_sitemaps", return_value=set())
+@mock.patch(
+    "wayback_machine_archiver.archiver.process_sitemaps", return_value=SitemapScan(set(), 0)
+)
 @mock.patch("wayback_machine_archiver.archiver.run_archive_workflow", return_value=(1, 0))
 def test_json_flag_passes_callback(mock_workflow, mock_sitemaps, cli_args, mock_credentials):
     """Verify that --json passes _write_json_result as the on_result callback."""
@@ -351,7 +364,9 @@ def test_json_flag_passes_callback(mock_workflow, mock_sitemaps, cli_args, mock_
     assert callable(call_kwargs["on_result"])
 
 
-@mock.patch("wayback_machine_archiver.archiver.process_sitemaps", return_value=set())
+@mock.patch(
+    "wayback_machine_archiver.archiver.process_sitemaps", return_value=SitemapScan(set(), 0)
+)
 @mock.patch("wayback_machine_archiver.archiver.run_archive_workflow", return_value=(1, 0))
 def test_no_json_flag_uses_default(mock_workflow, mock_sitemaps, cli_args, mock_credentials):
     """Verify that without --json, on_result is the module-level no-op."""
@@ -612,7 +627,9 @@ def test_json_multi_url(
 @mock.patch("wayback_machine_archiver.archiver.os.close")
 @mock.patch("wayback_machine_archiver.archiver.os.dup2")
 @mock.patch("wayback_machine_archiver.archiver.os.open", return_value=99)
-@mock.patch("wayback_machine_archiver.archiver.process_sitemaps", return_value=set())
+@mock.patch(
+    "wayback_machine_archiver.archiver.process_sitemaps", return_value=SitemapScan(set(), 0)
+)
 @mock.patch(
     "wayback_machine_archiver.archiver.run_archive_workflow",
     side_effect=BrokenPipeError,
@@ -639,7 +656,9 @@ def test_broken_pipe_exits_cleanly(
 # --- Edge case tests for --json output ---
 
 
-@mock.patch("wayback_machine_archiver.archiver.process_sitemaps", return_value=set())
+@mock.patch(
+    "wayback_machine_archiver.archiver.process_sitemaps", return_value=SitemapScan(set(), 0)
+)
 def test_json_with_no_urls_produces_no_output(mock_sitemaps, cli_args, mock_credentials, capsys):
     """With --json but no valid URLs, nothing is written to stdout."""
     cli_args(["archiver", "--json"])
@@ -740,3 +759,85 @@ def test_json_with_log_to_file(
     log_contents = log_file.read_text()
     assert url_to_archive in log_contents
     assert SECRET_COOKIE not in log_contents
+
+
+# --- Input source failures ---
+
+GOOD_PAGE = "https://example.com/good-page"
+URLSET = '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{}</urlset>'
+
+
+def _write_sitemap(path, *pages):
+    path.write_text(URLSET.format("".join(f"<url><loc>{page}</loc></url>" for page in pages)))
+    return f"file://{path}"
+
+
+@pytest.fixture
+def spn2_success(requests_mock, virtual_clock):
+    requests_mock.post(SPN2Client.SAVE_URL, json={"job_id": TEST_JOB_ID})
+    requests_mock.post(
+        SPN2Client.STATUS_URL,
+        json=[{"status": "success", "job_id": TEST_JOB_ID, "timestamp": TEST_TIMESTAMP}],
+    )
+    return requests_mock
+
+
+def _run_main(spn2, cli_args, capsys, *args):
+    """Run main() and return (exit code, submitted URLs, JSONL records)."""
+    from urllib.parse import parse_qs
+
+    cli_args(["archiver", "--json", *args])
+    try:
+        main()
+        code = 0
+    except SystemExit as exit_:
+        code = exit_.code
+    submitted = [
+        parse_qs(request.text)["url"][0]
+        for request in spn2.request_history
+        if request.url == SPN2Client.SAVE_URL
+    ]
+    records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    return code, submitted, records
+
+
+def test_missing_local_sitemap_fails_the_run(
+    spn2_success, cli_args, mock_credentials, capsys, tmp_path
+):
+    code, submitted, records = _run_main(
+        spn2_success, cli_args, capsys, "--sitemaps", f"file://{tmp_path}/nope.xml"
+    )
+
+    assert (code, submitted, records) == (1, [], [])
+
+
+def test_rejected_xml_fails_the_run_after_good_sibling(
+    spn2_success, cli_args, mock_credentials, capsys, tmp_path
+):
+    entity_doc = tmp_path / "entity.xml"
+    entity_doc.write_text('<!DOCTYPE urlset [<!ENTITY x "y">]>' + URLSET.format(""))
+    good = _write_sitemap(tmp_path / "good.xml", GOOD_PAGE)
+
+    code, submitted, records = _run_main(
+        spn2_success, cli_args, capsys, "--sitemaps", f"file://{entity_doc}", good
+    )
+
+    assert code == 1
+    assert submitted == [GOOD_PAGE]
+    assert [(r["url"], r["status"]) for r in records] == [(GOOD_PAGE, "success")]
+
+
+def test_missing_url_list_fails_the_run(spn2_success, cli_args, mock_credentials, capsys, tmp_path):
+    code, submitted, records = _run_main(
+        spn2_success, cli_args, capsys, "--file", str(tmp_path / "nope.txt"), GOOD_PAGE
+    )
+
+    assert code == 1
+    assert submitted == [GOOD_PAGE]
+    assert [r["url"] for r in records] == [GOOD_PAGE]
+
+
+def test_valid_empty_sitemap_succeeds(spn2_success, cli_args, mock_credentials, capsys, tmp_path):
+    empty = _write_sitemap(tmp_path / "empty.xml")
+
+    assert _run_main(spn2_success, cli_args, capsys, "--sitemaps", empty) == (0, [], [])
