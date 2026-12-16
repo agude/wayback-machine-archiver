@@ -58,40 +58,28 @@ def mock_credentials(monkeypatch):
 # --- Tests for URL gathering and shuffling ---
 
 
-@mock.patch(
-    "wayback_machine_archiver.archiver.process_sitemaps", return_value=SitemapScan(set(), 0)
-)
+UNSORTED_URLS = ["http://test.com/b", "http://test.com/c", "http://test.com/a"]
+
+
 @mock.patch("wayback_machine_archiver.archiver.run_archive_workflow", return_value=(0, 0))
-@mock.patch("wayback_machine_archiver.archiver.random.shuffle")
-def test_random_order_flag_shuffles_urls(
-    mock_shuffle, mock_workflow, mock_sitemaps, cli_args, mock_credentials
-):
-    """Verify that when --random-order is passed, random.shuffle is called."""
-    urls_to_archive = ["http://test.com/a", "http://test.com/b"]
-    cli_args(["archiver", "--random-order", *urls_to_archive])
+def test_default_order_is_sorted(mock_workflow, cli_args, mock_credentials):
+    """Without --random-order, runs are reproducible: URLs go out sorted."""
+    cli_args(["archiver", *UNSORTED_URLS])
     main()
-    mock_shuffle.assert_called_once()
 
-    passed_urls = mock_workflow.call_args[0][1]
-    assert set(passed_urls) == set(urls_to_archive)
+    assert mock_workflow.call_args[0][1] == sorted(UNSORTED_URLS)
 
 
-@mock.patch(
-    "wayback_machine_archiver.archiver.process_sitemaps", return_value=SitemapScan(set(), 0)
-)
 @mock.patch("wayback_machine_archiver.archiver.run_archive_workflow", return_value=(0, 0))
-@mock.patch("wayback_machine_archiver.archiver.random.shuffle")
-def test_default_order_does_not_shuffle(
-    mock_shuffle, mock_workflow, mock_sitemaps, cli_args, mock_credentials
+@mock.patch("wayback_machine_archiver.archiver.random.shuffle", side_effect=list.reverse)
+def test_random_order_flag_uses_the_shuffled_sequence(
+    _mock_shuffle, mock_workflow, cli_args, mock_credentials
 ):
-    """Verify that without --random-order, shuffle is not called."""
-    urls_to_archive = ["http://test.com/a", "http://test.com/b"]
-    cli_args(["archiver", *urls_to_archive])
+    """A deterministic stand-in shuffle: discarding its result fails this test."""
+    cli_args(["archiver", "--random-order", *UNSORTED_URLS])
     main()
-    mock_shuffle.assert_not_called()
 
-    passed_urls = mock_workflow.call_args[0][1]
-    assert set(passed_urls) == set(urls_to_archive)
+    assert mock_workflow.call_args[0][1] == sorted(UNSORTED_URLS, reverse=True)
 
 
 @mock.patch(

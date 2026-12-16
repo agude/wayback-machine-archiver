@@ -77,7 +77,7 @@ def create_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--random-order",
-        help="Randomizes the order of pages before archiving.",
+        help="Randomizes the order of pages before archiving. By default, pages are archived in sorted order.",
         dest="random_order",
         default=False,
         action="store_true",

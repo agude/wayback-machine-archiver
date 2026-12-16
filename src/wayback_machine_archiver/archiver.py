@@ -247,7 +247,8 @@ def main() -> None:
         )
     urls_to_archive = _filter_valid_urls(gathered.urls)
 
-    urls_to_process: list[str] = list(urls_to_archive)
+    # Sorted for reproducible runs; --random-order shuffles this sequence.
+    urls_to_process = sorted(urls_to_archive)
     if not urls_to_process:
         logging.warning("No unique URLs found to archive. Exiting.")
         if gathered.failed_sources:

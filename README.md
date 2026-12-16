@@ -104,6 +104,12 @@ If you run the script without credentials, it will exit with an error message.
 The script will automatically detect this file (or the equivalent environment
 variables) and use the authenticated API.
 
+## Order
+
+The archiver removes duplicate URLs and submits the rest in sorted order, so
+repeated runs over the same input submit URLs in the same sequence. Pass
+`--random-order` to shuffle them instead.
+
 ## Exit Status
 
 The archiver exits with status 0 when every requested source was read and
