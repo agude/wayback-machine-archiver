@@ -19,6 +19,14 @@ def _job_id_from_reply(reply: object) -> str | None:
     return job_id
 
 
+def _reply_shape(response: requests.Response) -> str:
+    """Describe a reply's JSON type and top-level keys without any values."""
+    reply = response.json()
+    if isinstance(reply, dict):
+        return f"JSON object with keys {sorted(map(str, reply))}"
+    return f"JSON {type(reply).__name__}"
+
+
 class SPN2Client:
     """
     Handles archiving using the authenticated SPN2 API.
@@ -62,7 +70,11 @@ class SPN2Client:
         r.raise_for_status()
         job_id = _job_id_from_reply(r.json())
         if job_id is None:
-            logging.warning("SPN2 reply for %s has no usable job_id: %s", url_to_archive, r.text)
+            # Never log the reply body: SPN2 can echo request fields such as
+            # capture_cookie back in it.
+            logging.warning(
+                "SPN2 reply for %s has no usable job_id (%s).", url_to_archive, _reply_shape(r)
+            )
             return None
 
         logging.info("Successfully submitted %s, job_id: %s", url_to_archive, job_id)

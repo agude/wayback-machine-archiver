@@ -178,51 +178,60 @@ def test_main_end_to_end_with_mocked_timing(
 
 
 SECRET_COOKIE = "session=cookie-value-7f3a9c2e"
+
+
+GOOD_SUBMIT = {"job_id": TEST_JOB_ID}
 GOOD_STATUS = [{"status": "success", "job_id": TEST_JOB_ID, "timestamp": TEST_TIMESTAMP}]
-
-
-def _error_row(status_ext: str | None) -> list[dict[str, str]]:
-    row = {"status": "error", "job_id": TEST_JOB_ID, "message": f"Request had {SECRET_COOKIE}"}
-    if status_ext is not None:
-        row["status_ext"] = status_ext
-    return [row]
 
 
 @pytest.mark.parametrize("log_level", [logging.DEBUG, logging.INFO], ids=["DEBUG", "INFO"])
 @pytest.mark.parametrize(
-    "status_reply",
+    ("submit_reply", "status_reply"),
     [
-        GOOD_STATUS,
-        [SECRET_COOKIE, {"echo": SECRET_COOKIE}, {**GOOD_STATUS[0], "echo": SECRET_COOKIE}],
-        _error_row("error:not-found"),
-        # Transient errors never logged the API message; the DEBUG status dump did.
-        _error_row("error:bad-gateway"),
-        _error_row(None),
+        (GOOD_SUBMIT, GOOD_STATUS),
+        ({"echo": SECRET_COOKIE}, GOOD_STATUS),
+        (
+            GOOD_SUBMIT,
+            [SECRET_COOKIE, {"echo": SECRET_COOKIE}, {**GOOD_STATUS[0], "echo": SECRET_COOKIE}],
+        ),
+        *(
+            (
+                GOOD_SUBMIT,
+                [
+                    {
+                        "status": "error",
+                        "job_id": TEST_JOB_ID,
+                        "status_ext": status_ext,
+                        "message": f"Request failed with cookie {SECRET_COOKIE}",
+                    }
+                ],
+            )
+            for status_ext in ["error:not-found", "error:service-unavailable", "error:new-code"]
+        ),
     ],
     ids=[
         "well-formed",
+        "malformed-submit-echo",
         "status-rows-echo",
         "permanent-error-message-echo",
         "transient-error-message-echo",
         "unknown-error-message-echo",
     ],
 )
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-@mock.patch("wayback_machine_archiver.clients.time.sleep")
 def test_capture_cookie_reaches_post_body_but_not_logs(
-    _mock_client_sleep,
-    _mock_workflow_sleep,
     log_level,
+    submit_reply,
     status_reply,
     cli_args,
     mock_credentials,
     requests_mock,
+    virtual_clock,
     caplog,
 ):
     """SPN2 replies can echo request fields, so no raw reply may reach the logs."""
     from urllib.parse import parse_qs
 
-    requests_mock.post(SPN2Client.SAVE_URL, json={"job_id": TEST_JOB_ID})
+    requests_mock.post(SPN2Client.SAVE_URL, json=submit_reply)
     requests_mock.post(SPN2Client.STATUS_URL, json=status_reply)
     cli_args(
         [
