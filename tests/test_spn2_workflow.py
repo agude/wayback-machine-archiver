@@ -1110,3 +1110,105 @@ def test_cooldown_with_no_pending_jobs_sleeps_until_submission_is_allowed(
     (_, first, sleeps_before_first), (_, second, sleeps_before_second) = client.submissions
     assert second - first == retry_after
     assert virtual_clock.sleeps[sleeps_before_first:sleeps_before_second] == [retry_after]
+
+
+# --- Interactions: rate limiting, retries, capacity and timeouts in one run ---
+
+
+class _MixedClient:
+    """Scripted SPN2 client on the virtual clock; each URL exercises one path.
+
+    Every job is pending for its first 30 s, then:
+
+    ok:       succeeds.
+    flaky:    first job fails with a transient error; the resubmission succeeds.
+    stuck:    stays pending until the workflow times it out.
+    limited:  first submission gets HTTP 429 with Retry-After; then succeeds.
+    gone:     fails with a permanent error.
+    refused:  every submission gets HTTP 503.
+    """
+
+    RETRY_AFTER = 600
+
+    def __init__(self, clock):
+        self.clock = clock
+        self.submissions = []  # (url, time)
+        self.accepted_at = {}
+        self.attempts = {}
+        self.largest_batch = 0
+
+    def submit_capture(self, url, rate_limit_wait, api_params):
+        self.submissions.append((url, self.clock.now))
+        name = url.removeprefix("https://").removesuffix(".com")
+        if name == "refused":
+            raise _http_error(503)
+        if name == "limited" and len(self.submissions_of(url)) == 1:
+            raise _http_error(429, {"Retry-After": str(self.RETRY_AFTER)})
+        self.accepted_at[url] = self.clock.now
+        self.attempts[url] = self.attempts.get(url, 0) + 1
+        return f"job-{name}"
+
+    def submissions_of(self, url):
+        return [at for submitted, at in self.submissions if submitted == url]
+
+    def check_status_batch(self, job_ids):
+        self.largest_batch = max(self.largest_batch, len(job_ids))
+        return [self._row(job_id) for job_id in job_ids]
+
+    def _row(self, job_id):
+        name = job_id.removeprefix("job-")
+        url = f"https://{name}.com"
+        age = self.clock.now - self.accepted_at[url]
+        success = {"job_id": job_id, "status": "success", "timestamp": "20261215000000"}
+        pending = {"job_id": job_id, "status": "pending"}
+        if name == "stuck" or age < 30:
+            return pending
+        if name == "gone":
+            return {"job_id": job_id, "status": "error", "status_ext": "error:not-found"}
+        if name == "flaky" and self.attempts[url] == 1:
+            return {"job_id": job_id, "status": "error", "status_ext": "error:service-unavailable"}
+        return success
+
+
+@mock.patch("wayback_machine_archiver.workflow.MAX_PENDING_JOBS", 3)
+def test_mixed_run_reports_every_url_once_with_its_own_outcome(virtual_clock, busy_loop_guard):
+    names = ["stuck", "ok", "limited", "flaky", "gone", "refused"]
+    urls = [f"https://{name}.com" for name in names]
+    client = _MixedClient(virtual_clock)
+    finished_at = {}
+    results = []
+
+    def record(result):
+        finished_at[result.url] = virtual_clock.now
+        results.append(result)
+
+    totals = run_archive_workflow(client, urls, 0, {}, on_result=record)
+
+    outcomes = {r.url.removeprefix("https://").removesuffix(".com"): r.error_code for r in results}
+    assert len(results) == len(urls)
+    assert outcomes == {
+        "stuck": "timeout",
+        "limited": None,
+        "ok": None,
+        "flaky": None,
+        "gone": "error:not-found",
+        "refused": "submit_failed",
+    }
+    assert totals == (3, 3)
+
+    # The pending-job limit holds while one slot is tied up by the stuck job.
+    assert client.largest_batch == 3
+
+    # No submission before Retry-After; a job already pending finished meanwhile.
+    rate_limited_at, resubmitted_at = client.submissions_of("https://limited.com")
+    cooldown_end = rate_limited_at + _MixedClient.RETRY_AFTER
+    assert resubmitted_at >= cooldown_end
+    assert not [at for _, at in client.submissions if rate_limited_at < at < cooldown_end]
+    assert finished_at["https://ok.com"] < cooldown_end
+
+    # The stuck job times out on its own clock, not on the run's.
+    stuck_accepted_at = client.submissions_of("https://stuck.com")[0]
+    assert finished_at["https://stuck.com"] >= stuck_accepted_at + workflow.JOB_TIMEOUT_SEC
+
+    assert len(client.submissions_of("https://refused.com")) == workflow.MAX_SUBMISSION_ATTEMPTS
+    assert len(client.submissions_of("https://flaky.com")) == 2

@@ -721,3 +721,50 @@ def test_valid_empty_sitemap_succeeds(spn2_success, cli_args, mock_credentials, 
     empty = _write_sitemap(tmp_path / "empty.xml")
 
     assert _run_main(spn2_success, cli_args, capsys, "--sitemaps", empty) == (0, [], [])
+
+
+def test_rate_limit_transient_error_and_bad_sitemap_in_one_run(
+    requests_mock, virtual_clock, cli_args, mock_credentials, capsys, tmp_path
+):
+    """A bad input source, a 429 and a transient job error each affect only their own URL."""
+    from urllib.parse import parse_qs
+
+    limited_page, flaky_page = "https://example.com/limited", "https://example.com/flaky"
+    submitted_at = {limited_page: [], flaky_page: []}
+
+    def save(request, context):
+        url = parse_qs(request.text)["url"][0]
+        submitted_at[url].append(virtual_clock.now)
+        if url == limited_page and len(submitted_at[url]) == 1:
+            context.status_code = 429
+            context.headers["Retry-After"] = "120"
+            return {}
+        return {"job_id": "job-" + url.rsplit("/", 1)[1]}
+
+    def status(request, context):
+        rows = []
+        for job_id in parse_qs(request.text)["job_ids"][0].split(","):
+            if job_id == "job-flaky" and len(submitted_at[flaky_page]) == 1:
+                rows.append({"job_id": job_id, "status": "error", "status_ext": "error:job-failed"})
+            else:
+                rows.append({"job_id": job_id, "status": "success", "timestamp": TEST_TIMESTAMP})
+        return rows
+
+    requests_mock.post(SPN2Client.SAVE_URL, json=save)
+    requests_mock.post(SPN2Client.STATUS_URL, json=status)
+    rejected = tmp_path / "rejected.xml"
+    rejected.write_text(REJECTED_XML["entity"])
+    good = _write_sitemap(tmp_path / "good.xml", limited_page, flaky_page)
+
+    code, submitted, records = _run_main(
+        requests_mock, cli_args, capsys, "--sitemaps", f"file://{rejected}", good
+    )
+
+    assert code == 1
+    assert sorted(submitted) == [flaky_page, flaky_page, limited_page, limited_page]
+    assert sorted((r["url"], r["status"]) for r in records) == [
+        (flaky_page, "success"),
+        (limited_page, "success"),
+    ]
+    first_try, retry = submitted_at[limited_page]
+    assert retry - first_try >= 120
