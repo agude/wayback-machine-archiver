@@ -13,7 +13,6 @@ import re
 import time
 from dataclasses import dataclass, field
 
-import pytest
 import requests
 from hypothesis import HealthCheck, event, given, settings
 from hypothesis import strategies as st
@@ -499,10 +498,3 @@ def test_poll_give_up_reports_every_url_once(scripts, lead_in, virtual_clock):
 
 def test_transient_and_permanent_codes_are_disjoint():
     assert not set(TRANSIENT_ERROR_MESSAGES) & set(PERMANENT_ERROR_MESSAGES)
-
-
-@pytest.mark.parametrize(
-    "code", sorted(set(TRANSIENT_ERROR_MESSAGES) | set(PERMANENT_ERROR_MESSAGES))
-)
-def test_error_codes_are_well_formed(code):
-    assert re.fullmatch(r"error:[a-z0-9]+(-[a-z0-9]+)*", code)

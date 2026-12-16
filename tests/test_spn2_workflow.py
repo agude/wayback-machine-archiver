@@ -1571,3 +1571,38 @@ def test_callback_error_propagates_without_repoll_or_duplicate_callback():
 
     assert delivered == ["https://a.com", "https://b.com"]
     assert client.check_status_batch.call_count == 2
+
+
+# --- Representative SPN2 error responses ---
+
+RETRIED = workflow.MAX_TRANSIENT_RETRIES + 1
+
+
+@pytest.mark.parametrize(
+    ("status_ext", "message", "submissions"),
+    [
+        ("error:no-browsers-available", "No browsers available.", RETRIED),
+        ("error:user-session-limit", "You have reached your session limit.", RETRIED),
+        ("error:job-failed", "Job failed.", RETRIED),
+        ("error:not-found", "Server returned 404 Not Found.", 1),
+        ("error:blocked-url", "This URL is in the Save Page Now exclusion list.", 1),
+        ("error:too-many-daily-captures", "This URL has been captured 5 times today.", 1),
+    ],
+)
+def test_representative_error_responses_are_retried_or_failed(status_ext, message, submissions):
+    """Real SPN2 codes, spelled as the service sends them, reach the right retry policy."""
+    client = mock.Mock()
+    client.submit_capture.return_value = "spn2-job"
+    client.check_status_batch.return_value = [
+        {"job_id": "spn2-job", "status": "error", "status_ext": status_ext, "message": message}
+    ]
+    results = []
+
+    with mock.patch.object(workflow.time, "sleep"):
+        totals = run_archive_workflow(
+            client, ["https://example.com"], 0, {}, on_result=results.append
+        )
+
+    assert client.submit_capture.call_count == submissions
+    assert totals == (0, 1)
+    assert results == [ArchiveResult("https://example.com", "failed", None, status_ext, "spn2-job")]
