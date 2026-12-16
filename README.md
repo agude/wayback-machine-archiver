@@ -132,8 +132,10 @@ The archiver exits with status 0 when every requested source was read and
 every URL was archived, including a run whose sitemaps are valid but empty.
 
 It exits with status 1 when any URL fails to archive or any requested input
-source fails: a missing `--file`, or a sitemap that cannot be downloaded,
-read, or parsed. A failed source does not stop the run. The archiver still
+source fails: a missing `--file`, a sitemap that cannot be downloaded, read,
+or parsed, or an XML document whose root is not `<urlset>` or
+`<sitemapindex>`, such as an HTML error page served in place of the sitemap.
+A failed source does not stop the run. The archiver still
 archives the URLs from the sources that worked, then exits with status 1.
 Source errors go to the log, never to `--json` output.
 
