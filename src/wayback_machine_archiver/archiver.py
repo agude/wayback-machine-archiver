@@ -48,6 +48,22 @@ def _create_session_with_retries(
     return session
 
 
+def _create_spn2_session() -> requests.Session:
+    """Create the SPN2 session: status polls retry, capture submissions never do.
+
+    The workflow owns submission attempts and their rate-limit pauses. urllib3
+    retries a 429 that carries Retry-After even when 429 is absent from
+    status_forcelist, and every retried POST /save can start another capture.
+    """
+    session = _create_session_with_retries()
+    status_adapter = session.get_adapter(SPN2Client.STATUS_URL)
+    # Requests picks the longest matching prefix, and SAVE_URL is a prefix of
+    # STATUS_URL, so the status endpoint needs its own mount to keep retrying.
+    session.mount(SPN2Client.STATUS_URL, status_adapter)
+    session.mount(SPN2Client.SAVE_URL, HTTPAdapter(max_retries=0))
+    return session
+
+
 def _is_valid_url(url: str) -> bool:
     """Check if a URL has a valid structure for archiving."""
     try:
@@ -215,7 +231,7 @@ def main() -> None:
         random.shuffle(urls_to_process)
 
     logging.info("SPN2 credentials found. Using authenticated API workflow.")
-    client_session = _create_session_with_retries()
+    client_session = _create_spn2_session()
     client = SPN2Client(session=client_session, access_key=access_key, secret_key=secret_key)
     on_result = _write_json_result if args.json_output else _NOOP_CALLBACK
     try:
