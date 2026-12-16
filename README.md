@@ -144,8 +144,8 @@ options:
                         Sets the logging level. Defaults to WARNING
                         (case-insensitive).
   --log-to-file LOG_FILE
-                        Redirects logs to a specified file instead of the
-                        console.
+                        Deprecated; removed in 6.0.0. Append stderr to the
+                        file instead: 2>> FILE.
   --archive-sitemap-also
                         Submits the URL of the sitemap itself to be archived.
   --rate-limit-wait RATE_LIMIT_IN_SEC

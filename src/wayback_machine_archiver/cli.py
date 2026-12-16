@@ -57,7 +57,7 @@ def create_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--log-to-file",
-        help="Redirects logs to a specified file instead of the console.",
+        help="Deprecated; removed in 6.0.0. Append stderr to the file instead: 2>> FILE.",
         dest="log_file",
         default=None,
     )
