@@ -88,7 +88,7 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 # Real-world sitemap fixture; its curly apostrophes are the test data.
-"tests/test_extract_pages_from_sitemap.py" = ["RUF001"]
+"tests/test_sitemap_parsing.py" = ["RUF001"]
 
 [tool.mypy]
 python_version = "3.10"

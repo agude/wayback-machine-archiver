@@ -67,7 +67,10 @@ disagrees fails the release job by design.
 ## Testing notes
 
 `requests-mock` for HTTP, `unittest.mock` for environment and IO. Test files
-mirror the module structure (`test_cli.py`, `test_spn2_client.py`, …).
+mirror the module structure (`test_cli.py`, `test_spn2_client.py`, …), except
+sitemap tests, which are grouped by concern: `test_sitemap_parsing.py` and
+`test_sitemap_traversal.py`. `test_spn2_session.py` drives the real HTTP
+adapters against a loopback server.
 
 `tests/properties/` holds Hypothesis property tests. The main one,
 `test_workflow_rounds_props.py`, drives `run_archive_workflow` against a fake

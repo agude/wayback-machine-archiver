@@ -1,13 +1,19 @@
-"""Tests for sitemaps.process_sitemaps orchestration function."""
+"""Sitemap traversal: downloading, recursing into indexes, and handling failures."""
 
 import logging
+from unittest import mock
 from unittest.mock import patch
 
 import pytest
 import requests
 
-from wayback_machine_archiver import sitemaps
-from wayback_machine_archiver.sitemaps import LOCAL_PREFIX, SitemapScan, process_sitemaps
+from wayback_machine_archiver import REQUEST_TIMEOUT, sitemaps
+from wayback_machine_archiver.sitemaps import (
+    LOCAL_PREFIX,
+    SitemapScan,
+    download_remote_sitemap,
+    process_sitemaps,
+)
 
 # Test data
 VALID_SITEMAP_XML = """<?xml version="1.0" encoding="UTF-8"?>
@@ -232,3 +238,31 @@ def test_local_index_may_select_local_child(session, secret_sitemap, tmp_path):
     result = process_sitemaps([f"{LOCAL_PREFIX}{root}"], session).urls
 
     assert result == {"https://example.com/from-local-file"}
+
+
+# --- download_remote_sitemap ---
+
+
+def test_download_remote_sitemap(requests_mock, session):
+    url = "https://example.com/sitemap.xml"
+    requests_mock.get(url, content=VALID_SITEMAP_XML.encode("UTF-8"))
+
+    assert download_remote_sitemap(url, session) == VALID_SITEMAP_XML.encode("UTF-8")
+
+
+def test_download_remote_sitemap_with_status_error(requests_mock, session):
+    url = "https://example.com/sitemap.xml"
+    requests_mock.get(url, content=VALID_SITEMAP_XML.encode("UTF-8"), status_code=404)
+
+    with pytest.raises(requests.exceptions.HTTPError):
+        download_remote_sitemap(url, session)
+
+
+def test_download_remote_sitemap_sets_a_request_timeout():
+    """Without a timeout, an unresponsive sitemap host blocks the run forever."""
+    session = mock.Mock()
+    session.get.return_value.content = b"<urlset/>"
+
+    download_remote_sitemap("https://example.com/sitemap.xml", session)
+
+    session.get.assert_called_once_with("https://example.com/sitemap.xml", timeout=REQUEST_TIMEOUT)
