@@ -6,7 +6,7 @@ from unittest import mock
 import pytest
 
 from wayback_machine_archiver import __version__
-from wayback_machine_archiver.archiver import _is_valid_url, main
+from wayback_machine_archiver.archiver import _build_api_params, _is_valid_url, main
 from wayback_machine_archiver.cli import JS_TIMEOUT_MAX, JS_TIMEOUT_MIN, create_parser
 from wayback_machine_archiver.sitemaps import SitemapScan
 
@@ -142,71 +142,12 @@ def test_main_exits_if_no_credentials(mock_logging_error, cli_args, mock_no_cred
 # --- Tests for API option parsing ---
 
 
-def test_api_option_flags_are_parsed_correctly():
-    """
-    Directly tests the parser to ensure all API flags are correctly defined
-    and their default values are as expected.
-    """
-    parser = create_parser()
+def test_defaults_send_no_api_options_and_no_json_output():
+    """Flag values are covered by the _build_api_params property and end-to-end JSON tests."""
+    args = create_parser().parse_args([])
 
-    # Test default values (when no flags are passed)
-    args = parser.parse_args([])
-    assert args.capture_all is False
-    assert args.capture_outlinks is False
-    assert args.capture_screenshot is False
-    assert args.delay_wb_availability is False
-    assert args.force_get is False
-    assert args.skip_first_archive is False
-    assert args.email_result is False
-    assert args.if_not_archived_within is None
-    assert args.js_behavior_timeout is None
-    assert args.capture_cookie is None
-    assert args.use_user_agent is None
-
-    # Test boolean flags are set to True
-    args = parser.parse_args(
-        [
-            "--capture-all",
-            "--capture-outlinks",
-            "--capture-screenshot",
-            "--delay-wb-availability",
-            "--force-get",
-            "--skip-first-archive",
-            "--email-result",
-        ]
-    )
-    assert args.capture_all is True
-    assert args.capture_outlinks is True
-    assert args.capture_screenshot is True
-    assert args.delay_wb_availability is True
-    assert args.force_get is True
-    assert args.skip_first_archive is True
-    assert args.email_result is True
-
-    # Test value-based flags
-    args = parser.parse_args(
-        [
-            "--if-not-archived-within",
-            "10d 5h",
-            "--js-behavior-timeout",
-            "25",
-            "--capture-cookie",
-            "name=value",
-            "--user-agent",
-            "MyTestAgent/1.0",
-        ]
-    )
-    assert args.if_not_archived_within == "10d 5h"
-    assert args.js_behavior_timeout == 25
-    assert args.capture_cookie == "name=value"
-    assert args.use_user_agent == "MyTestAgent/1.0"
-
-    # Test --json flag
-    args = parser.parse_args([])
+    assert _build_api_params(args) == {}
     assert args.json_output is False
-
-    args = parser.parse_args(["--json"])
-    assert args.json_output is True
 
 
 # --- Tests for URL validation ---
