@@ -14,7 +14,7 @@ from . import REQUEST_TIMEOUT
 LOCAL_PREFIX = "file://"
 MAX_SITEMAP_INDEX_DEPTH = 5
 
-__all__ = ["LOCAL_PREFIX", "SitemapScan", "process_sitemaps"]
+__all__ = ["LOCAL_PREFIX", "SitemapScan", "process_sitemaps", "sitemap_is_local"]
 
 
 class SitemapScan(NamedTuple):
@@ -41,8 +41,7 @@ def download_remote_sitemap(sitemap_url: str, session: requests.Session) -> byte
 def load_local_sitemap(sitemap_filepath: str) -> bytes:
     """Load a local sitemap file."""
     logging.debug("Loading local sitemap: %s", sitemap_filepath)
-    if sitemap_filepath.startswith(LOCAL_PREFIX):
-        sitemap_filepath = sitemap_filepath[len(LOCAL_PREFIX) :]
+    sitemap_filepath = sitemap_filepath.removeprefix(LOCAL_PREFIX)
     return Path(sitemap_filepath).read_bytes()
 
 

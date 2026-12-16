@@ -17,7 +17,7 @@ from urllib3.util.retry import Retry
 from . import __version__
 from .cli import create_parser
 from .clients import SPN2Client
-from .sitemaps import process_sitemaps
+from .sitemaps import process_sitemaps, sitemap_is_local
 from .workflow import _NOOP_CALLBACK, ArchiveResult, run_archive_workflow
 
 _DEFAULT_RETRY_COUNT = 5
@@ -162,7 +162,7 @@ def _gather_urls(args: argparse.Namespace) -> GatheredUrls:
         urls.update(sitemap_scan.urls)
         failed_sources += sitemap_scan.failed_sources
         if args.archive_sitemap:
-            remote_sitemaps = {s for s in args.sitemaps if not s.startswith("file://")}
+            remote_sitemaps = {s for s in args.sitemaps if not sitemap_is_local(s)}
             urls.update(remote_sitemaps)
 
     if args.file:
