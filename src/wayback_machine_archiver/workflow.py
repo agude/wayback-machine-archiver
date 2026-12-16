@@ -240,16 +240,17 @@ def _poll_pending_jobs(
 
     batch_statuses: list[dict[str, Any]] = client.check_status_batch(job_ids_to_check)
 
+    # Rows are described, never logged whole: SPN2 can echo request fields.
     for status_data in batch_statuses:
         if not isinstance(status_data, dict):
-            logging.debug("Ignoring non-object status response: %s", status_data)
+            logging.debug("Ignoring non-object status row (%s).", type(status_data).__name__)
             continue
         job_id = status_data.get("job_id")
         if not job_id:
-            logging.debug("Status response missing job_id: %s", status_data)
+            logging.debug("Ignoring status row without job_id (keys %s).", sorted(status_data))
             continue
         if not isinstance(job_id, str):
-            logging.debug("Status response has invalid job_id: %s", job_id)
+            logging.debug("Ignoring status row with a %s job_id.", type(job_id).__name__)
             continue
         if job_id not in pending_jobs:
             logging.debug("Received status for unknown job_id: %s", job_id)
@@ -350,11 +351,12 @@ def _poll_pending_jobs(
                 helpful_message = PERMANENT_ERROR_MESSAGES.get(
                     status_ext, "An unrecoverable error occurred."
                 )
+                # The API message can echo request fields such as the capture cookie.
                 logging.error(
-                    "Permanent error for %s: %s (API message: %s)",
+                    "Permanent error for %s: %s (API code: %s)",
                     original_url,
                     helpful_message,
-                    api_message,
+                    status_ext,
                 )
                 on_result(
                     ArchiveResult(

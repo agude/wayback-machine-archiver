@@ -71,5 +71,5 @@ class SPN2Client:
                 all_results.extend(result)
             else:
                 all_results.append(result)
-        logging.debug("Status API response: %s", all_results)
+        logging.debug("Status API returned %d rows.", len(all_results))
         return all_results
