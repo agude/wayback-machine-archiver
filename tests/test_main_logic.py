@@ -12,7 +12,6 @@ import pytest
 from wayback_machine_archiver import workflow
 from wayback_machine_archiver.archiver import _write_json_result, main
 from wayback_machine_archiver.clients import SPN2Client
-from wayback_machine_archiver.sitemaps import SitemapScan
 from wayback_machine_archiver.workflow import ArchiveResult
 
 
@@ -58,13 +57,8 @@ def test_random_order_flag_uses_the_shuffled_sequence(
     assert mock_workflow.call_args[0][1] == sorted(UNSORTED_URLS, reverse=True)
 
 
-@mock.patch(
-    "wayback_machine_archiver.archiver.process_sitemaps", return_value=SitemapScan(set(), 0)
-)
 @mock.patch("wayback_machine_archiver.archiver.run_archive_workflow", return_value=(0, 0))
-def test_main_builds_and_passes_api_params(
-    mock_workflow, mock_sitemaps, cli_args, mock_credentials
-):
+def test_main_builds_and_passes_api_params(mock_workflow, cli_args, mock_credentials):
     """
     Verify that main() correctly constructs the api_params dictionary from CLI
     flags and passes it to the workflow.
@@ -97,13 +91,8 @@ def test_main_builds_and_passes_api_params(
 # --- Tests for exit codes ---
 
 
-@mock.patch(
-    "wayback_machine_archiver.archiver.process_sitemaps", return_value=SitemapScan(set(), 0)
-)
 @mock.patch("wayback_machine_archiver.archiver.run_archive_workflow", return_value=(0, 3))
-def test_main_exits_with_code_1_on_failures(
-    mock_workflow, mock_sitemaps, cli_args, mock_credentials
-):
+def test_main_exits_with_code_1_on_failures(mock_workflow, cli_args, mock_credentials):
     """Verify that main() calls sys.exit(1) when any captures fail."""
     cli_args(["archiver", "http://test.com"])
     with pytest.raises(SystemExit) as exc_info:
@@ -246,33 +235,16 @@ def test_capture_cookie_reaches_post_body_but_not_logs(
 # --- Tests for --archive-sitemap-also flag ---
 
 
+REMOTE_SITEMAP = "https://example.com/sitemap.xml"
+
+
 @pytest.mark.parametrize(
-    "sitemaps,use_flag,expected_urls",
+    ("sitemap_kinds", "use_flag", "includes_remote_sitemap"),
     [
-        # Remote sitemap with flag: sitemap URL should be included
-        (
-            ["https://example.com/sitemap.xml"],
-            True,
-            {EXTRACTED_PAGE_URL, "https://example.com/sitemap.xml"},
-        ),
-        # Local sitemap with flag: local path should NOT be included
-        (
-            ["file:///tmp/sitemap.xml"],
-            True,
-            {EXTRACTED_PAGE_URL},
-        ),
-        # Mixed sitemaps with flag: only remote sitemap should be included
-        (
-            ["https://example.com/sitemap.xml", "file:///tmp/sitemap.xml"],
-            True,
-            {EXTRACTED_PAGE_URL, "https://example.com/sitemap.xml"},
-        ),
-        # Remote sitemap without flag: sitemap URL should NOT be included
-        (
-            ["https://example.com/sitemap.xml"],
-            False,
-            {EXTRACTED_PAGE_URL},
-        ),
+        (["remote"], True, True),
+        (["local"], True, False),
+        (["remote", "local"], True, True),
+        (["remote"], False, False),
     ],
     ids=[
         "remote_with_flag_includes_sitemap",
@@ -281,33 +253,32 @@ def test_capture_cookie_reaches_post_body_but_not_logs(
         "without_flag_excludes_sitemap",
     ],
 )
-@mock.patch(
-    "wayback_machine_archiver.archiver.process_sitemaps",
-    return_value=SitemapScan({EXTRACTED_PAGE_URL}, 0),
-)
 @mock.patch("wayback_machine_archiver.archiver.run_archive_workflow", return_value=(0, 0))
 def test_archive_sitemap_also_behavior(
     mock_workflow,
-    mock_process_sitemaps,
-    sitemaps,
+    sitemap_kinds,
     use_flag,
-    expected_urls,
+    includes_remote_sitemap,
     cli_args,
     mock_credentials,
+    requests_mock,
+    tmp_path,
 ):
-    """
-    Verify that --archive-sitemap-also correctly includes remote sitemap URLs
-    in the archive list while excluding local file paths.
-    """
-    args = ["archiver", "--sitemaps", *sitemaps]
+    """--archive-sitemap-also adds remote sitemap URLs but never local paths."""
+    sitemap_xml = f"<urlset><url><loc>{EXTRACTED_PAGE_URL}</loc></url></urlset>"
+    requests_mock.get(REMOTE_SITEMAP, text=sitemap_xml)
+    local_sitemap = tmp_path / "sitemap.xml"
+    local_sitemap.write_text(sitemap_xml)
+    sitemap_inputs = {"remote": REMOTE_SITEMAP, "local": f"file://{local_sitemap}"}
+    args = ["archiver", "--sitemaps", *(sitemap_inputs[kind] for kind in sitemap_kinds)]
     if use_flag:
         args.append("--archive-sitemap-also")
 
     cli_args(args)
     main()
 
-    passed_urls = mock_workflow.call_args[0][1]
-    assert set(passed_urls) == expected_urls
+    expected_urls = {EXTRACTED_PAGE_URL} | ({REMOTE_SITEMAP} if includes_remote_sitemap else set())
+    assert set(mock_workflow.call_args[0][1]) == expected_urls
 
 
 # --- Tests for --json output ---
@@ -536,15 +507,11 @@ def test_json_multi_url(
 @mock.patch("wayback_machine_archiver.archiver.os.dup2")
 @mock.patch("wayback_machine_archiver.archiver.os.open", return_value=99)
 @mock.patch(
-    "wayback_machine_archiver.archiver.process_sitemaps", return_value=SitemapScan(set(), 0)
-)
-@mock.patch(
     "wayback_machine_archiver.archiver.run_archive_workflow",
     side_effect=BrokenPipeError,
 )
 def test_broken_pipe_exits_cleanly(
     mock_workflow,
-    mock_sitemaps,
     mock_os_open,
     mock_dup2,
     mock_os_close,
@@ -564,10 +531,7 @@ def test_broken_pipe_exits_cleanly(
 # --- Edge case tests for --json output ---
 
 
-@mock.patch(
-    "wayback_machine_archiver.archiver.process_sitemaps", return_value=SitemapScan(set(), 0)
-)
-def test_json_with_no_urls_produces_no_output(mock_sitemaps, cli_args, mock_credentials, capsys):
+def test_json_with_no_urls_produces_no_output(cli_args, mock_credentials, capsys):
     """With --json but no valid URLs, nothing is written to stdout."""
     cli_args(["archiver", "--json"])
     main()

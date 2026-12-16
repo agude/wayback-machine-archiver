@@ -8,7 +8,6 @@ import pytest
 from wayback_machine_archiver import __version__
 from wayback_machine_archiver.archiver import _build_api_params, _is_valid_url, main
 from wayback_machine_archiver.cli import JS_TIMEOUT_MAX, JS_TIMEOUT_MIN, create_parser
-from wayback_machine_archiver.sitemaps import SitemapScan
 
 # Test constants
 EXPECTED_LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
@@ -22,15 +21,11 @@ EXPECTED_LOG_DATEFMT = "%Y-%m-%dT%H:%M:%S%z"
     "input_level, expected_level",
     [("info", "INFO"), ("DEBUG", "DEBUG")],
 )
-@mock.patch(
-    "wayback_machine_archiver.archiver.process_sitemaps", return_value=SitemapScan(set(), 0)
-)
 @mock.patch("wayback_machine_archiver.archiver.run_archive_workflow", return_value=(0, 0))
 @mock.patch("wayback_machine_archiver.archiver.logging.basicConfig")
 def test_log_level(
     mock_basic_config,
     mock_workflow,
-    mock_sitemaps,
     input_level,
     expected_level,
     cli_args,
@@ -47,12 +42,9 @@ def test_log_level(
     )
 
 
-@mock.patch(
-    "wayback_machine_archiver.archiver.process_sitemaps", return_value=SitemapScan(set(), 0)
-)
 @mock.patch("wayback_machine_archiver.archiver.run_archive_workflow", return_value=(0, 0))
 @mock.patch("wayback_machine_archiver.archiver.logging.basicConfig")
-def test_log_to_file(mock_basic_config, mock_workflow, mock_sitemaps, cli_args, mock_credentials):
+def test_log_to_file(mock_basic_config, mock_workflow, cli_args, mock_credentials):
     """Verify that --log-to-file passes the filename to the logging config."""
     log_file = "archive.log"
     cli_args(["archiver", "http://test.com", "--log-to-file", log_file])
@@ -101,13 +93,8 @@ def test_log_to_file_prints_a_deprecation_warning_on_stderr(
     "user_input, expected_wait",
     [(2, 9), (10, 10)],
 )
-@mock.patch(
-    "wayback_machine_archiver.archiver.process_sitemaps", return_value=SitemapScan(set(), 0)
-)
 @mock.patch("wayback_machine_archiver.archiver.run_archive_workflow", return_value=(0, 0))
-def test_rate_limit_override(
-    mock_workflow, mock_sitemaps, user_input, expected_wait, cli_args, mock_credentials
-):
+def test_rate_limit_override(mock_workflow, user_input, expected_wait, cli_args, mock_credentials):
     """Verify the script enforces the minimum rate-limit for authenticated users."""
     cli_args(["archiver", "http://test.com", "--rate-limit-wait", str(user_input)])
     main()
@@ -185,13 +172,8 @@ def test_is_valid_url(url, expected):
     assert _is_valid_url(url) == expected
 
 
-@mock.patch(
-    "wayback_machine_archiver.archiver.process_sitemaps", return_value=SitemapScan(set(), 0)
-)
 @mock.patch("wayback_machine_archiver.archiver.run_archive_workflow", return_value=(0, 0))
-def test_invalid_urls_are_filtered_with_warning(
-    mock_workflow, mock_sitemaps, cli_args, mock_credentials, caplog
-):
+def test_invalid_urls_are_filtered_with_warning(mock_workflow, cli_args, mock_credentials, caplog):
     """Verify that invalid URLs are filtered out and logged as warnings."""
     cli_args(["archiver", "https://valid.com", "not-a-url", "ftp://wrong.com"])
 
