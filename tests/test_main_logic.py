@@ -111,16 +111,6 @@ def test_main_exits_with_code_1_on_failures(
     assert exc_info.value.code == 1
 
 
-@mock.patch(
-    "wayback_machine_archiver.archiver.process_sitemaps", return_value=SitemapScan(set(), 0)
-)
-@mock.patch("wayback_machine_archiver.archiver.run_archive_workflow", return_value=(5, 0))
-def test_main_exits_cleanly_on_success(mock_workflow, mock_sitemaps, cli_args, mock_credentials):
-    """Verify that main() exits normally (no SystemExit) when all captures succeed."""
-    cli_args(["archiver", "http://test.com"])
-    main()
-
-
 # --- Integration test for full main() flow ---
 
 

@@ -267,7 +267,9 @@ def test_invalid_urls_are_filtered_with_warning(
 
 
 @pytest.mark.parametrize("flag", ["--if-not-archived-within", "--capture-cookie", "--user-agent"])
-@pytest.mark.parametrize("value", ["", "   "])
+@pytest.mark.parametrize(
+    "value", ["", "   ", "\t", " \t\n "], ids=["empty", "spaces", "tab", "mixed"]
+)
 def test_api_string_options_reject_empty_values(flag, value, capsys):
     """An empty value would otherwise be silently dropped from the API request."""
     parser = create_parser()

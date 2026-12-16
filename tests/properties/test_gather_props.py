@@ -8,7 +8,6 @@ from pathlib import Path
 from unittest import mock
 from urllib.parse import urlparse
 
-import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
@@ -187,24 +186,6 @@ def test_build_api_params_includes_every_provided_flag_value(
     )
 
     assert archiver._build_api_params(parsed_args) == expected_params
-
-
-@pytest.mark.parametrize(
-    ("option_flag", "parameter_name"),
-    [
-        ("--if-not-archived-within", "if_not_archived_within"),
-        ("--capture-cookie", "capture_cookie"),
-        ("--user-agent", "use_user_agent"),
-    ],
-)
-@given(value=st.text(alphabet=" \t", max_size=3))
-def test_empty_api_option_values_are_rejected(
-    option_flag: str, parameter_name: str, value: str
-) -> None:
-    """An empty value would otherwise be dropped silently from the API request."""
-    del parameter_name
-    with pytest.raises(SystemExit):
-        create_parser().parse_args([option_flag, value])
 
 
 @given(rate_limit=st.integers(min_value=-1_000_000, max_value=1_000_000))

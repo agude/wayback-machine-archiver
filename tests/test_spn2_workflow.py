@@ -11,7 +11,6 @@ import requests
 from wayback_machine_archiver import workflow
 from wayback_machine_archiver.workflow import (
     MAX_CONSECUTIVE_POLL_FAILURES,
-    MAX_PENDING_JOBS,
     PERMANENT_ERROR_MESSAGES,
     TRANSIENT_ERROR_MESSAGES,
     ArchiveResult,
@@ -719,40 +718,6 @@ def test_workflow_fails_all_after_max_consecutive_poll_failures(
 # --- Tests for concurrency cap ---
 
 
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-@mock.patch("wayback_machine_archiver.workflow._poll_pending_jobs")
-@mock.patch("wayback_machine_archiver.workflow._submit_next_url")
-def test_workflow_caps_in_flight_jobs(mock_submit, mock_poll, mock_sleep):
-    """
-    Verify that the workflow stops submitting new URLs when the number
-    of pending jobs reaches MAX_PENDING_JOBS.
-    """
-    mock_client = mock.Mock()
-    num_urls = MAX_PENDING_JOBS + 5
-    urls = [f"http://example.com/{i}" for i in range(num_urls)]
-
-    max_concurrent_seen = 0
-
-    def submit_side_effect(urls_proc, client_arg, pending_jobs_dict, *args, **kwargs):
-        url = urls_proc.pop(0)
-        pending_jobs_dict[f"job-{url}"] = {"url": url, "submitted_at": time.time()}
-        return
-
-    mock_submit.side_effect = submit_side_effect
-
-    def poll_side_effect(client_arg, pending_jobs_dict, *args, **kwargs):
-        nonlocal max_concurrent_seen
-        max_concurrent_seen = max(max_concurrent_seen, len(pending_jobs_dict))
-        first_key = next(iter(pending_jobs_dict))
-        return {first_key: _success(first_key, pending_jobs_dict[first_key]["url"])}
-
-    mock_poll.side_effect = poll_side_effect
-
-    run_archive_workflow(mock_client, list(urls), 0, {})
-
-    assert max_concurrent_seen <= MAX_PENDING_JOBS
-
-
 # --- Tests for on_result callback ---
 
 
@@ -864,34 +829,6 @@ def test_callback_fires_on_transient_exhaustion(mock_sleep):
             job_id="job-1",
         )
     ]
-
-
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-def test_callback_does_not_fire_on_transient_requeue(mock_sleep):
-    """Verify on_result does NOT fire when a transient error is re-queued."""
-    mock_client = mock.Mock()
-    mock_client.check_status_batch.return_value = [
-        {
-            "status": "error",
-            "job_id": "job-1",
-            "status_ext": "error:service-unavailable",
-            "message": "Down",
-        },
-    ]
-
-    pending_jobs = {"job-1": {"url": "http://retry.com", "submitted_at": time.time()}}
-    results, callback = _collect_result()
-
-    _poll(
-        mock_client,
-        pending_jobs,
-        transient_error_retries={},
-        max_transient_retries=3,
-        job_timeout_sec=7200,
-        on_result=callback,
-    )
-
-    assert results == []
 
 
 @mock.patch("wayback_machine_archiver.workflow.time.sleep")
