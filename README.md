@@ -34,7 +34,7 @@ cd wayback-machine-archiver
 pip install .
 ```
 
-All dependencies are handled automatically. Archiver supports Python 3.8+.
+All dependencies are handled automatically. Archiver supports Python 3.10+.
 
 ## Usage
 
@@ -121,89 +121,35 @@ read, or parsed. A failed source does not stop the run. The archiver still
 archives the URLs from the sources that worked, then exits with status 1.
 Source errors go to the log, never to `--json` output.
 
+## JSON Output
+
+Pass `--json` to write one JSON object per URL to standard output. Logs go to
+standard error, so redirect standard output to keep the results:
+
+```bash
+archiver --json https://example.com/page https://example.com/missing > results.jsonl
+```
+
+Each line records one URL's final result:
+
+```json
+{"url": "https://example.com/missing", "job_id": "spn2-b", "status": "failed", "archive_url": null, "error_code": "error:not-found", "recorded_at": "2026-12-16T02:47:09.103484+00:00"}
+{"url": "https://example.com/page", "job_id": "spn2-a", "status": "success", "archive_url": "https://web.archive.org/web/20261215093000/https://example.com/page", "error_code": null, "recorded_at": "2026-12-16T02:47:09.104577+00:00"}
+```
+
+- `status` is `success` or `failed`.
+- `error_code` holds the SPN2 code (such as `error:not-found`) or one of the
+  archiver's own: `submit_failed`, `timeout`, or `poll_failure`.
+- A URL without an `http://` or `https://` scheme is skipped with a warning
+  and produces no record.
+- If SPN2 reports only an earlier capture of the page and no new result
+  arrives within an hour, the record is a success whose `archive_url` points
+  to that earlier capture. If SPN2 reports success without a capture time,
+  `archive_url` omits the timestamp and resolves to the newest capture.
+
 ## Help
 
-For a full list of command-line flags, Archiver has built-in help displayed
-with `archiver --help`:
-
-```
-usage: archiver [-h] [--version] [--file FILE]
-                [--sitemaps SITEMAPS [SITEMAPS ...]]
-                [--log {DEBUG,INFO,WARNING,ERROR,CRITICAL}]
-                [--log-to-file LOG_FILE]
-                [--archive-sitemap-also]
-                [--rate-limit-wait RATE_LIMIT_IN_SEC]
-                [--random-order] [--capture-all]
-                [--capture-outlinks] [--capture-screenshot]
-                [--delay-wb-availability] [--force-get]
-                [--skip-first-archive] [--email-result]
-                [--if-not-archived-within <timedelta>]
-                [--js-behavior-timeout <seconds>]
-                [--capture-cookie <cookie>]
-                [--user-agent <string>]
-                [urls ...]
-
-A script to backup a web pages with Internet Archive
-
-positional arguments:
-  urls                  Specifies the URLs of the pages to archive.
-
-options:
-  -h, --help            show this help message and exit
-  --version             show program's version number and exit
-  --file FILE           Specifies the path to a file containing URLs to save,
-                        one per line.
-  --sitemaps SITEMAPS [SITEMAPS ...]
-                        Specifies one or more URIs to sitemaps listing pages
-                        to archive. Local paths must be prefixed with
-                        'file://'.
-  --log {DEBUG,INFO,WARNING,ERROR,CRITICAL}
-                        Sets the logging level. Defaults to WARNING
-                        (case-insensitive).
-  --log-to-file LOG_FILE
-                        Deprecated; removed in 6.0.0. Append stderr to the
-                        file instead: 2>> FILE.
-  --archive-sitemap-also
-                        Submits the URL of the sitemap itself to be archived.
-  --rate-limit-wait RATE_LIMIT_IN_SEC
-                        Specifies the number of seconds to wait between
-                        submissions. A minimum of 5 seconds is enforced for
-                        authenticated users. Defaults to 15.
-  --random-order        Randomizes the order of pages before archiving.
-
-SPN2 API Options:
-  Control the behavior of the Internet Archive capture API.
-
-  --capture-all         Captures a web page even if it returns an error (e.g.,
-                        404, 500).
-  --capture-outlinks    Captures web page outlinks automatically. Note: this
-                        can significantly increase the total number of
-                        captures and runtime.
-  --capture-screenshot  Captures a full page screenshot.
-  --delay-wb-availability
-                        Reduces load on Internet Archive systems by making the
-                        capture publicly available after ~12 hours instead of
-                        immediately.
-  --force-get           Bypasses the headless browser check, which can speed
-                        up captures for non-HTML content (e.g., PDFs, images).
-  --skip-first-archive  Speeds up captures by skipping the check for whether
-                        this is the first time a URL has been archived.
-  --email-result        Sends an email report of the captured URLs to the
-                        user's registered email.
-  --if-not-archived-within <timedelta>
-                        Captures only if the latest capture is older than
-                        <timedelta> (e.g., '3d 5h').
-  --js-behavior-timeout <seconds>
-                        Runs JS code for <N> seconds after page load to
-                        trigger dynamic content. Defaults to 5, max is 30. Use
-                        0 to disable for static pages.
-  --capture-cookie <cookie>
-                        Uses an extra HTTP Cookie value when capturing the
-                        target page.
-  --user-agent <string>
-                        Uses a custom HTTP User-Agent value when capturing the
-                        target page.
-```
+Run `archiver --help` for every flag, including the SPN2 capture options.
 
 ## Setting Up a `Sitemap.xml` for Github Pages
 
