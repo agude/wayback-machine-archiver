@@ -1,4 +1,5 @@
 import copy
+import itertools
 import logging
 import time
 from datetime import datetime, timezone
@@ -11,7 +12,9 @@ import requests
 from wayback_machine_archiver import workflow
 from wayback_machine_archiver.workflow import (
     MAX_CONSECUTIVE_POLL_FAILURES,
+    MAX_TRANSIENT_RETRIES,
     PERMANENT_ERROR_MESSAGES,
+    REQUEUE,
     TRANSIENT_ERROR_MESSAGES,
     ArchiveResult,
     StatusPollError,
@@ -30,46 +33,6 @@ def _no_stale_status_checks(monkeypatch):
     test_stale_* tests cover them with realistic times."""
     monkeypatch.setattr(workflow, "STALE_STATUS_WINDOW_SEC", 0)
     monkeypatch.setattr(workflow, "CLOCK_SKEW_TOLERANCE_SEC", float("inf"))
-
-
-def _poll(
-    client,
-    pending_jobs,
-    transient_error_retries,
-    max_transient_retries,
-    job_timeout_sec,
-    *,
-    on_result=None,
-):
-    """Poll once and settle the outcomes as run_archive_workflow does.
-
-    Returns (successful URLs, failed URLs, requeued URLs).
-    """
-    results = []
-    requeued = []
-
-    def record(result):
-        results.append(result)
-        if on_result is not None:
-            on_result(result)
-
-    outcomes = _poll_pending_jobs(
-        client, pending_jobs, transient_error_retries, max_transient_retries, job_timeout_sec
-    )
-    _settle(outcomes, pending_jobs, requeued, record, _Totals())
-    successful = [r.url for r in results if r.status == "success"]
-    failed = [r.url for r in results if r.status == "failed"]
-    return successful, failed, requeued
-
-
-def _success(job_id, url):
-    return ArchiveResult(
-        url=url,
-        status="success",
-        archive_url=f"https://web.archive.org/web/20250101000000/{url}",
-        error_code=None,
-        job_id=job_id,
-    )
 
 
 # --- Tests for _submit_next_url ---
@@ -223,51 +186,55 @@ def test_submit_next_url_passes_api_params_to_client():
     )
 
 
-# --- Tests for _poll_pending_jobs ---
+# --- Status classification: _poll_pending_jobs returns outcomes ---
 
 
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-def test_poll_uses_batch_and_removes_completed_jobs(mock_sleep):
-    """
-    Verify that jobs with 'success' or 'error' status are removed from the
-    pending list via the batch endpoint, while 'pending' jobs remain.
-    """
-    mock_client = mock.Mock()
-    # Define the return value for the single batch request
-    mock_client.check_status_batch.return_value = [
+def _poll_once(rows, pending_jobs, transient_error_retries=None, *, job_timeout_sec=7200):
+    """Poll once against a client that answers with rows; return the outcomes."""
+    client = mock.Mock()
+    client.check_status_batch.return_value = rows
+    retries = {} if transient_error_retries is None else transient_error_retries
+    return _poll_pending_jobs(
+        client, pending_jobs, retries, MAX_TRANSIENT_RETRIES, job_timeout_sec, poll_interval_sec=0
+    )
+
+
+def _pending(url, *, age=0.0):
+    return {"url": url, "submitted_at": time.time() - age}
+
+
+def _failed(url, job_id, error_code):
+    return ArchiveResult(url, "failed", None, error_code, job_id)
+
+
+def _succeeded(url, job_id, timestamp="20250101000000"):
+    return ArchiveResult(
+        url, "success", f"https://web.archive.org/web/{timestamp}/{url}", None, job_id
+    )
+
+
+def test_poll_classifies_every_row_from_one_batch_request():
+    client = mock.Mock()
+    client.check_status_batch.return_value = [
         {"status": "success", "job_id": "job-success", "timestamp": "20250101000000"},
         {"status": "error", "job_id": "job-error", "message": "Too many redirects."},
         {"status": "pending", "job_id": "job-pending"},
     ]
-
-    # --- Use the new data structure for pending_jobs ---
-    now = time.time()
     pending_jobs = {
-        "job-success": {"url": "http://a.com", "submitted_at": now},
-        "job-error": {"url": "http://b.com", "submitted_at": now},
-        "job-pending": {"url": "http://c.com", "submitted_at": now},
+        "job-success": _pending("http://a.com"),
+        "job-error": _pending("http://b.com"),
+        "job-pending": _pending("http://c.com"),
     }
+    before = copy.deepcopy(pending_jobs)
 
-    # --- Provide the new required arguments ---
-    successful, failed, requeued = _poll(
-        mock_client,
-        pending_jobs,
-        transient_error_retries={},
-        max_transient_retries=3,
-        job_timeout_sec=7200,
-    )
+    outcomes = _poll_pending_jobs(client, pending_jobs, {}, 3, 7200, poll_interval_sec=0)
 
-    # Assertions
-    mock_client.check_status_batch.assert_called_once_with(
-        ["job-success", "job-error", "job-pending"]
-    )
-    # --- Check the new data structure in the assertion ---
-    assert list(pending_jobs.keys()) == ["job-pending"]
-    assert pending_jobs["job-pending"]["url"] == "http://c.com"
-    assert successful == ["http://a.com"]
-    assert failed == ["http://b.com"]
-    assert requeued == []
-    mock_sleep.assert_called_once()
+    client.check_status_batch.assert_called_once_with(["job-success", "job-error", "job-pending"])
+    assert outcomes == {
+        "job-success": _succeeded("http://a.com", "job-success"),
+        "job-error": _failed("http://b.com", "job-error", "error:unknown"),
+    }
+    assert pending_jobs == before, "Polling decides; _settle removes finished jobs"
 
 
 @pytest.mark.parametrize(
@@ -276,599 +243,222 @@ def test_poll_uses_batch_and_removes_completed_jobs(mock_sleep):
         (
             "error:service-unavailable",
             "Service is down",
-            "requeue",
+            REQUEUE,
             logging.WARNING,
             TRANSIENT_ERROR_MESSAGES["error:service-unavailable"],
         ),
         (
             "error:not-found",
             "Page not found",
-            "fail",
+            _failed("http://example.com", "job-1", "error:not-found"),
             logging.ERROR,
             PERMANENT_ERROR_MESSAGES["error:not-found"],
         ),
         (
             "error:some-new-unseen-error",
             "A new error",
-            "fail",
+            _failed("http://example.com", "job-1", "error:some-new-unseen-error"),
             logging.ERROR,
             "An unrecoverable error occurred.",
         ),
-        # --- NEW TEST CASE ---
-        # This simulates the bug: the status_ext is a generic failure, but the
-        # message contains "RecursionError", which should trigger a requeue.
+        # A generic failure whose message names RecursionError is transient.
         (
             "error:job-failed",
             "encoding with 'idna' codec failed (RecursionError: maximum recursion depth exceeded)",
-            "requeue",
+            REQUEUE,
             logging.WARNING,
             TRANSIENT_ERROR_MESSAGES["error:recursion-error"],
         ),
     ],
 )
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-def test_poll_pending_jobs_handles_errors_intelligently(
-    mock_sleep,
-    caplog,
-    status_ext,
-    api_message,
-    expected_outcome,
-    expected_log_level,
-    expected_log_snippet,
+def test_poll_classifies_errors_and_explains_them(
+    caplog, status_ext, api_message, expected_outcome, expected_log_level, expected_log_snippet
 ):
-    """
-    Verify that _poll_pending_jobs correctly categorizes errors as either
-    transient (re-queue) or permanent (fail) and logs helpful messages.
-    """
-    mock_client = mock.Mock()
-    mock_client.check_status_batch.return_value = [
-        {
-            "status": "error",
-            "job_id": "job-1",
-            "status_ext": status_ext,
-            "message": api_message,
-        }
-    ]
-    # --- Use the new data structure for pending_jobs ---
-    pending_jobs = {"job-1": {"url": "http://example.com", "submitted_at": time.time()}}
+    row = {"status": "error", "job_id": "job-1", "status_ext": status_ext, "message": api_message}
 
     with caplog.at_level(logging.WARNING):
-        # --- Provide the new required arguments ---
-        successful, failed, requeued = _poll(
-            mock_client,
-            pending_jobs,
-            transient_error_retries={},
-            max_transient_retries=3,
-            job_timeout_sec=7200,
-        )
+        outcomes = _poll_once([row], {"job-1": _pending("http://example.com")})
 
-    assert not successful
-    if expected_outcome == "requeue":
-        assert requeued == ["http://example.com"]
-        assert not failed
-    else:  # fail
-        assert not requeued
-        assert failed == ["http://example.com"]
-
+    assert outcomes == {"job-1": expected_outcome}
     assert len(caplog.records) == 1
-    log_record = caplog.records[0]
-    assert log_record.levelno == expected_log_level
-    assert expected_log_snippet in log_record.message
+    assert caplog.records[0].levelno == expected_log_level
+    assert expected_log_snippet in caplog.records[0].message
 
 
-# --- Corrected test for run_archive_workflow dynamic polling ---
-
-
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-@mock.patch("wayback_machine_archiver.workflow._poll_pending_jobs")
-@mock.patch("wayback_machine_archiver.workflow._submit_next_url")
-def test_run_archive_workflow_dynamic_polling_is_fast_and_correct(
-    mock_submit, mock_poll, mock_sleep
-):
-    """
-    Verify that the polling wait time increases exponentially when jobs are pending
-    and the submission queue is empty, and that the test runs quickly.
-    """
-    mock_client = mock.Mock()
-    initial_urls = ["http://a.com"]
-    # Use a mutable list for the test to simulate its modification by _submit_next_url
-    urls_to_process_list = list(initial_urls)
-    rate_limit_in_sec = 0
-    api_params = {}
-
-    # Configure mock_submit to simulate a successful submission
-    # It needs to modify the urls_to_process_list and pending_jobs_dict passed to it
-    def submit_side_effect(urls_proc, client_arg, pending_jobs_dict, *args, **kwargs):
-        url = urls_proc.pop(0)  # Remove the URL from the list
-        pending_jobs_dict[f"job-{url}"] = {"url": url, "submitted_at": time.time()}
-
-    mock_submit.side_effect = submit_side_effect
-
-    # Configure mock_poll to simulate jobs staying pending, then succeeding
-    poll_calls = 0
-
-    def poll_side_effect(client_arg, pending_jobs_dict, *args, **kwargs):
-        nonlocal poll_calls
-        poll_calls += 1
-        if poll_calls <= 3:  # Simulate pending for 3 calls
-            return {}
-        # Simulate success on the 4th call
-        return {job_id: _success(job_id, job["url"]) for job_id, job in pending_jobs_dict.items()}
-
-    mock_poll.side_effect = poll_side_effect
-
-    # Call the main workflow function
-    run_archive_workflow(mock_client, urls_to_process_list, rate_limit_in_sec, api_params)
-
-    # Assertions
-    # Check the calls to time.sleep
-    # We expect sleep to be called between polling cycles when the submission
-    # queue is empty.
-    # Cycle 1: Submits URL. Polls. Loop continues.
-    # Cycle 2: No URLs to submit. Polls. Sleeps for 5s.
-    # Cycle 3: No URLs to submit. Polls. Sleeps for 7s (5 * 1.5).
-    # Cycle 4: No URLs to submit. Polls. Sleeps for 10s (7 * 1.5).
-    # Cycle 5: No URLs to submit. Polls (job succeeds). Loop terminates.
-    # We filter out the small 0.2s sleeps that happen inside _poll_pending_jobs.
-    sleep_calls = [call[0][0] for call in mock_sleep.call_args_list if call[0][0] > 1]
-
-    assert sleep_calls == [5, 7, 10]
-    assert mock_submit.call_count == 1
-    # The poll side effect now runs 4 times to get to the success case
-    assert mock_poll.call_count == 4
-    assert not urls_to_process_list  # Ensure the initial URL list is empty
-
-
-def test_poll_gives_up_after_max_transient_retries(caplog):
-    """
-    Verify that if a URL fails with a transient error more times than allowed,
-    it is marked as a permanent failure and not re-queued.
-    """
-    mock_client = mock.Mock()
-    mock_client.check_status_batch.return_value = [
-        {
-            "status": "error",
-            "job_id": "job-1",
-            "status_ext": "error:service-unavailable",  # A transient error
-            "message": "API message",
-        }
-    ]
-
+def test_poll_fails_a_transient_error_once_retries_are_spent(caplog):
+    row = {"status": "error", "job_id": "job-1", "status_ext": "error:service-unavailable"}
     url = "http://example.com"
-    max_retries = 3
+    retries = {url: MAX_TRANSIENT_RETRIES}
 
-    # Simulate that this URL has already failed 3 times with a transient error
-    transient_error_retries = {url: 3}
-    pending_jobs = {"job-1": {"url": url, "submitted_at": time.time()}}
+    with caplog.at_level(logging.ERROR):
+        outcomes = _poll_once([row], {"job-1": _pending(url)}, retries)
 
-    with caplog.at_level(logging.INFO):
-        successful, failed, requeued = _poll(
-            mock_client,
-            pending_jobs,
-            transient_error_retries,
-            max_transient_retries=max_retries,
-            job_timeout_sec=7200,
-        )
-
-    # Assertions
-    assert not successful
-    assert not requeued, "URL should not have been re-queued"
-    assert failed == [url], "URL should have been marked as failed"
+    assert outcomes == {"job-1": _failed(url, "job-1", "error:service-unavailable")}
     assert "Marking as a permanent failure" in caplog.text
     # Three retries plus the failed final attempt make four failures.
-    assert f"transient error {max_retries + 1} times" in caplog.text
+    assert f"transient error {MAX_TRANSIENT_RETRIES + 1} times" in caplog.text
 
 
-def test_poll_fails_job_after_timeout(caplog):
-    """
-    Verify that a job that remains in a 'pending' state for longer than the
-    timeout period is marked as a failure.
-    """
-    mock_client = mock.Mock()
-    mock_client.check_status_batch.return_value = [{"status": "pending", "job_id": "job-stuck"}]
-
+def test_poll_times_out_a_job_pending_past_the_timeout(caplog):
     url = "http://stuck.com"
-    timeout_sec = 3600  # 1 hour
+    pending_jobs = {"job-stuck": _pending(url, age=3600 + 60)}
 
-    # Simulate a job that was submitted long ago, well before the timeout
-    stale_timestamp = time.time() - (timeout_sec + 60)
-    pending_jobs = {"job-stuck": {"url": url, "submitted_at": stale_timestamp}}
-
-    with caplog.at_level(logging.INFO):
-        successful, failed, requeued = _poll(
-            mock_client,
-            pending_jobs,
-            transient_error_retries={},
-            max_transient_retries=3,
-            job_timeout_sec=timeout_sec,
+    with caplog.at_level(logging.ERROR):
+        outcomes = _poll_once(
+            [{"status": "pending", "job_id": "job-stuck"}], pending_jobs, job_timeout_sec=3600
         )
 
-    # Assertions
-    assert not successful
-    assert not requeued
-    assert failed == [url], "Stuck job should have been marked as failed"
+    assert outcomes == {"job-stuck": _failed(url, "job-stuck", "timeout")}
     assert "timed out after being pending" in caplog.text
 
 
-# --- Tests for unknown job_id handling in batch responses ---
-
-
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-def test_poll_skips_unknown_job_ids_from_batch_response(mock_sleep, caplog):
-    """Verify that unknown job_ids in batch responses are silently skipped."""
-    mock_client = mock.Mock()
-
-    # API returns 3 jobs: one unknown, one success, one still pending
-    mock_client.check_status_batch.return_value = [
-        {
-            "status": "success",
-            "job_id": "unknown-job-not-in-pending",
-            "timestamp": "20250115000000",
-        },
-        {"status": "success", "job_id": "known-job-1", "timestamp": "20250115000000"},
-        {"status": "pending", "job_id": "known-job-2"},
-    ]
-
-    now = time.time()
-    pending_jobs = {
-        "known-job-1": {"url": "http://a.com", "submitted_at": now},
-        "known-job-2": {"url": "http://b.com", "submitted_at": now},
-    }
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [{"status": "success", "job_id": "unknown-1", "timestamp": "20250115000000"}],
+        [{"status": "error", "job_id": "unknown-2", "message": "Not found"}],
+        [{"status": "success", "timestamp": "20250115000000"}],
+        [None],
+        [[]],
+        ["pending"],
+        [{"job_id": ["job"]}],
+    ],
+    ids=["unknown-success", "unknown-error", "missing-job-id", "null", "list", "string", "list-id"],
+)
+def test_poll_ignores_rows_that_name_no_pending_job(caplog, rows):
+    good_row = {"status": "success", "job_id": "job", "timestamp": "20250101000000"}
+    pending_jobs = {"job": _pending("http://a.com"), "other": _pending("http://b.com")}
 
     with caplog.at_level(logging.DEBUG):
-        successful, failed, requeued = _poll(
-            mock_client,
-            pending_jobs,
-            transient_error_retries={},
-            max_transient_retries=3,
-            job_timeout_sec=7200,
-        )
+        outcomes = _poll_once([*rows, good_row], pending_jobs)
 
-    # The unknown job should be ignored - only known-job-1 is marked successful
-    assert successful == ["http://a.com"]
-    assert failed == []
-    assert requeued == []
-
-    # known-job-1 should be removed, known-job-2 should remain pending
-    assert "known-job-1" not in pending_jobs
-    assert "known-job-2" in pending_jobs
-    assert pending_jobs["known-job-2"]["url"] == "http://b.com"
-
-    # Verify the unknown job was silently skipped (no ERROR logged for it)
-    error_records = [r for r in caplog.records if r.levelno >= logging.ERROR]
-    for record in error_records:
-        assert "unknown-job-not-in-pending" not in record.message
+    assert outcomes == {"job": _succeeded("http://a.com", "job")}
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
 
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-def test_poll_handles_missing_job_id_field_in_response(mock_sleep, caplog):
-    """
-    Verify that if the batch API returns a status object without a job_id
-    field, it is silently skipped.
-    """
-    mock_client = mock.Mock()
-
-    # API returns one object with no job_id field
-    mock_client.check_status_batch.return_value = [
-        {"status": "success", "timestamp": "20250115000000"},  # Missing job_id
-        {"status": "success", "job_id": "valid-job", "timestamp": "20250115000000"},
-    ]
-
-    now = time.time()
-    pending_jobs = {
-        "valid-job": {"url": "http://valid.com", "submitted_at": now},
-    }
-
-    with caplog.at_level(logging.DEBUG):
-        successful, failed, requeued = _poll(
-            mock_client,
-            pending_jobs,
-            transient_error_retries={},
-            max_transient_retries=3,
-            job_timeout_sec=7200,
-        )
-
-    # Only the valid job should be processed
-    assert successful == ["http://valid.com"]
-    assert failed == []
-    assert requeued == []
-    assert not pending_jobs  # Should be empty now
-
-    # Verify no ERROR was logged for the missing job_id
-    error_records = [r for r in caplog.records if r.levelno >= logging.ERROR]
-    assert len(error_records) == 0
-
-
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-def test_poll_handles_all_unknown_job_ids(mock_sleep, caplog):
-    """
-    Verify that if the batch API returns only unknown job_ids,
-    the pending_jobs dict remains unchanged and no errors occur.
-    """
-    mock_client = mock.Mock()
-
-    # API returns only unknown job_ids
-    mock_client.check_status_batch.return_value = [
-        {"status": "success", "job_id": "unknown-1", "timestamp": "20250115000000"},
-        {"status": "error", "job_id": "unknown-2", "message": "Not found"},
-    ]
-
-    now = time.time()
-    original_pending = {
-        "real-job-1": {"url": "http://real1.com", "submitted_at": now},
-        "real-job-2": {"url": "http://real2.com", "submitted_at": now},
-    }
-    pending_jobs = copy.deepcopy(original_pending)
-
-    with caplog.at_level(logging.DEBUG):
-        successful, failed, requeued = _poll(
-            mock_client,
-            pending_jobs,
-            transient_error_retries={},
-            max_transient_retries=3,
-            job_timeout_sec=7200,
-        )
-
-    # No jobs should be processed
-    assert successful == []
-    assert failed == []
-    assert requeued == []
-
-    # pending_jobs should be unchanged
-    assert pending_jobs == original_pending
-
-    # Verify no ERROR was logged for the unknown job_ids
-    error_records = [r for r in caplog.records if r.levelno >= logging.ERROR]
-    assert len(error_records) == 0
-
-
-# --- Tests for poll failure resilience ---
-
-
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-def test_poll_exception_propagates_to_caller(mock_sleep):
-    """
-    Verify that _poll_pending_jobs reports a failed status request as
-    StatusPollError instead of catching it and clearing all jobs.
-    """
-    mock_client = mock.Mock()
-    mock_client.check_status_batch.side_effect = requests.exceptions.ConnectionError("network down")
-
-    now = time.time()
-    pending_jobs = {
-        "job-1": {"url": "http://a.com", "submitted_at": now},
-        "job-2": {"url": "http://b.com", "submitted_at": now},
-    }
+def test_poll_reports_a_failed_status_request_as_status_poll_error():
+    client = mock.Mock()
+    client.check_status_batch.side_effect = requests.exceptions.ConnectionError("network down")
+    pending_jobs = {"job-1": _pending("http://a.com")}
 
     with pytest.raises(StatusPollError):
-        _poll_pending_jobs(
-            mock_client,
-            pending_jobs,
-            transient_error_retries={},
-            max_transient_retries=3,
-            job_timeout_sec=7200,
-        )
-
-    assert len(pending_jobs) == 2, "Pending jobs must survive a poll failure"
+        _poll_pending_jobs(client, pending_jobs, {}, 3, 7200, poll_interval_sec=0)
 
 
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-@mock.patch("wayback_machine_archiver.workflow._poll_pending_jobs")
-@mock.patch("wayback_machine_archiver.workflow._submit_next_url")
-def test_workflow_survives_transient_poll_failures(mock_submit, mock_poll, mock_sleep, caplog):
-    """
-    Verify that a single poll failure does not fail all pending jobs,
-    and that recovery on the next poll resets the failure counter.
-    """
-    mock_client = mock.Mock()
+# --- Orchestration: run_archive_workflow with a fake client ---
 
-    def submit_side_effect(urls_proc, client_arg, pending_jobs_dict, *args, **kwargs):
-        url = urls_proc.pop(0)
-        pending_jobs_dict[f"job-{url}"] = {"url": url, "submitted_at": time.time()}
-        return
 
-    mock_submit.side_effect = submit_side_effect
+def test_settle_finishes_results_requeues_the_rest_and_keeps_pending_jobs():
+    pending_jobs = {
+        "job-a": _pending("http://a.com"),
+        "job-b": _pending("http://b.com"),
+        "job-c": _pending("http://c.com"),
+    }
+    outcomes = {
+        "job-a": _succeeded("http://a.com", "job-a"),
+        "job-b": REQUEUE,
+    }
+    urls_to_process = []
+    results = []
+    totals = _Totals()
 
-    call_count = 0
+    _settle(outcomes, pending_jobs, urls_to_process, results.append, totals)
 
-    def poll_side_effect(client_arg, pending_jobs_dict, *args, **kwargs):
-        nonlocal call_count
-        call_count += 1
-        if call_count == 1:
-            raise StatusPollError("blip")
-        return {job_id: _success(job_id, job["url"]) for job_id, job in pending_jobs_dict.items()}
+    assert results == [_succeeded("http://a.com", "job-a")]
+    assert urls_to_process == ["http://b.com"]
+    assert list(pending_jobs) == ["job-c"]
+    assert (totals.successes, totals.failures) == (1, 0)
 
-    mock_poll.side_effect = poll_side_effect
+
+def test_workflow_polling_delay_grows_and_stays_bounded(virtual_clock):
+    polls_until_done = 12
+    poll_times = []
+
+    def check_status_batch(job_ids):
+        poll_times.append(virtual_clock.now)
+        status = "success" if len(poll_times) > polls_until_done else "pending"
+        return [{"job_id": job_ids[0], "status": status, "timestamp": "20250101000000"}]
+
+    client = mock.Mock()
+    client.submit_capture.return_value = "job"
+    client.check_status_batch.side_effect = check_status_batch
+
+    assert run_archive_workflow(client, ["http://a.com"], 0, {}) == (1, 0)
+
+    gaps = [round(later - earlier, 6) for earlier, later in itertools.pairwise(poll_times)]
+    assert gaps == sorted(gaps), "Polling delays must not shrink while the job is pending"
+    assert gaps[0] < gaps[-1]
+    assert max(gaps) <= workflow.MAX_POLLING_WAIT + 1
+    assert gaps[-1] >= workflow.MAX_POLLING_WAIT
+
+
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        (
+            {"status": "success", "timestamp": "20250101000000"},
+            _succeeded("http://a.com", "job"),
+        ),
+        (
+            {"status": "error", "status_ext": "error:not-found", "message": "404"},
+            _failed("http://a.com", "job", "error:not-found"),
+        ),
+        (
+            {"status": "error", "status_ext": "error:service-unavailable", "message": "Down"},
+            _failed("http://a.com", "job", "error:service-unavailable"),
+        ),
+        ({"status": "pending"}, _failed("http://a.com", "job", "timeout")),
+    ],
+    ids=["success", "permanent-error", "transient-exhaustion", "timeout"],
+)
+def test_workflow_emits_one_result_per_url(virtual_clock, row, expected):
+    client = mock.Mock()
+    client.submit_capture.return_value = "job"
+    client.check_status_batch.return_value = [{"job_id": "job", **row}]
+    results = []
+
+    totals = run_archive_workflow(client, ["http://a.com"], 0, {}, on_result=results.append)
+
+    assert results == [expected]
+    assert totals == ((1, 0) if expected.status == "success" else (0, 1))
+
+
+def test_workflow_survives_a_transient_poll_failure(virtual_clock, caplog):
+    client = mock.Mock()
+    client.submit_capture.return_value = "job"
+    client.check_status_batch.side_effect = [
+        requests.exceptions.ConnectionError("blip"),
+        [{"job_id": "job", "status": "success", "timestamp": "20250101000000"}],
+    ]
+    results = []
 
     with caplog.at_level(logging.WARNING):
-        run_archive_workflow(mock_client, ["http://a.com"], 0, {})
+        run_archive_workflow(client, ["http://a.com"], 0, {}, on_result=results.append)
 
+    assert results == [_succeeded("http://a.com", "job")]
     assert "Poll request failed (1/" in caplog.text
-    error_records = [r for r in caplog.records if "Marking all" in r.message]
-    assert not error_records, "Should not have failed all jobs after one poll error"
 
 
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-@mock.patch("wayback_machine_archiver.workflow._poll_pending_jobs")
-@mock.patch("wayback_machine_archiver.workflow._submit_next_url")
-def test_workflow_fails_all_after_max_consecutive_poll_failures(
-    mock_submit, mock_poll, mock_sleep, caplog
-):
-    """
-    Verify that after MAX_CONSECUTIVE_POLL_FAILURES consecutive poll
-    failures, all pending jobs are marked as failed.
-    """
-    mock_client = mock.Mock()
-
-    def submit_side_effect(urls_proc, client_arg, pending_jobs_dict, *args, **kwargs):
-        url = urls_proc.pop(0)
-        pending_jobs_dict[f"job-{url}"] = {"url": url, "submitted_at": time.time()}
-        return
-
-    mock_submit.side_effect = submit_side_effect
-
-    mock_poll.side_effect = StatusPollError("persistent failure")
+def test_workflow_fails_pending_jobs_after_consecutive_poll_failures(virtual_clock, caplog):
+    client = mock.Mock()
+    client.submit_capture.return_value = "job"
+    client.check_status_batch.side_effect = requests.exceptions.ConnectionError("down")
+    results = []
 
     with caplog.at_level(logging.ERROR):
-        run_archive_workflow(mock_client, ["http://a.com"], 0, {})
+        totals = run_archive_workflow(client, ["http://a.com"], 0, {}, on_result=results.append)
 
+    assert results == [_failed("http://a.com", "job", "poll_failure")]
+    assert totals == (0, 1)
+    assert client.check_status_batch.call_count == MAX_CONSECUTIVE_POLL_FAILURES
     assert f"Polling failed {MAX_CONSECUTIVE_POLL_FAILURES} consecutive times" in caplog.text
-
-
-# --- Tests for concurrency cap ---
-
-
-# --- Tests for on_result callback ---
-
-
-def _collect_result():
-    """Helper: returns a (list, callback) pair for capturing on_result calls."""
-    results: list[ArchiveResult] = []
-    return results, results.append
-
-
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-def test_callback_fires_on_success(mock_sleep):
-    """Verify on_result is called with status 'success' and the archive URL."""
-    mock_client = mock.Mock()
-    mock_client.check_status_batch.return_value = [
-        {"status": "success", "job_id": "job-1", "timestamp": "20250101000000"},
-    ]
-
-    now = time.time()
-    pending_jobs = {"job-1": {"url": "http://a.com", "submitted_at": now}}
-    results, callback = _collect_result()
-
-    _poll(
-        mock_client,
-        pending_jobs,
-        transient_error_retries={},
-        max_transient_retries=3,
-        job_timeout_sec=7200,
-        on_result=callback,
-    )
-
-    assert results == [
-        ArchiveResult(
-            url="http://a.com",
-            status="success",
-            archive_url="https://web.archive.org/web/20250101000000/http://a.com",
-            error_code=None,
-            job_id="job-1",
-        )
-    ]
-
-
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-def test_callback_fires_on_permanent_error(mock_sleep):
-    """Verify on_result reports 'failed' with the API error code."""
-    mock_client = mock.Mock()
-    mock_client.check_status_batch.return_value = [
-        {
-            "status": "error",
-            "job_id": "job-1",
-            "status_ext": "error:not-found",
-            "message": "Page not found",
-        },
-    ]
-
-    pending_jobs = {"job-1": {"url": "http://gone.com", "submitted_at": time.time()}}
-    results, callback = _collect_result()
-
-    _poll(
-        mock_client,
-        pending_jobs,
-        transient_error_retries={},
-        max_transient_retries=3,
-        job_timeout_sec=7200,
-        on_result=callback,
-    )
-
-    assert results == [
-        ArchiveResult(
-            url="http://gone.com",
-            status="failed",
-            archive_url=None,
-            error_code="error:not-found",
-            job_id="job-1",
-        )
-    ]
-
-
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-def test_callback_fires_on_transient_exhaustion(mock_sleep):
-    """Verify on_result fires 'failed' with the API error code when retries are exhausted."""
-    mock_client = mock.Mock()
-    mock_client.check_status_batch.return_value = [
-        {
-            "status": "error",
-            "job_id": "job-1",
-            "status_ext": "error:service-unavailable",
-            "message": "Down",
-        },
-    ]
-
-    pending_jobs = {"job-1": {"url": "http://flaky.com", "submitted_at": time.time()}}
-    results, callback = _collect_result()
-
-    _poll(
-        mock_client,
-        pending_jobs,
-        transient_error_retries={"http://flaky.com": 3},
-        max_transient_retries=3,
-        job_timeout_sec=7200,
-        on_result=callback,
-    )
-
-    assert results == [
-        ArchiveResult(
-            url="http://flaky.com",
-            status="failed",
-            archive_url=None,
-            error_code="error:service-unavailable",
-            job_id="job-1",
-        )
-    ]
-
-
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-def test_callback_fires_on_timeout(mock_sleep):
-    """Verify on_result fires with status 'failed' and error_code 'timeout'."""
-    mock_client = mock.Mock()
-    mock_client.check_status_batch.return_value = [
-        {"status": "pending", "job_id": "job-stuck"},
-    ]
-
-    stale = time.time() - 7200
-    pending_jobs = {"job-stuck": {"url": "http://stuck.com", "submitted_at": stale}}
-    results, callback = _collect_result()
-
-    _poll(
-        mock_client,
-        pending_jobs,
-        transient_error_retries={},
-        max_transient_retries=3,
-        job_timeout_sec=3600,
-        on_result=callback,
-    )
-
-    assert results == [
-        ArchiveResult(
-            url="http://stuck.com",
-            status="failed",
-            archive_url=None,
-            error_code="timeout",
-            job_id="job-stuck",
-        )
-    ]
 
 
 def test_submit_exhaustion_returns_submit_failed_result():
     """Verify exhausted submissions produce 'failed' with error_code 'submit_failed'."""
-    mock_client = mock.Mock()
     result = _submit_next_url(
         ["http://doomed.com"],
-        mock_client,
+        mock.Mock(),
         {},
         5,
         {"http://doomed.com": 3},
@@ -876,49 +466,7 @@ def test_submit_exhaustion_returns_submit_failed_result():
         max_retries=3,
     )
 
-    assert result == ArchiveResult(
-        url="http://doomed.com",
-        status="failed",
-        archive_url=None,
-        error_code="submit_failed",
-        job_id=None,
-    )
-
-
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-@mock.patch("wayback_machine_archiver.workflow._poll_pending_jobs")
-@mock.patch("wayback_machine_archiver.workflow._submit_next_url")
-def test_callback_fires_on_poll_failure_bailout(mock_submit, mock_poll, mock_sleep):
-    """Verify on_result fires 'failed' with error_code 'poll_failure' for each pending job."""
-    mock_client = mock.Mock()
-
-    def submit_side_effect(urls_proc, client_arg, pending_jobs_dict, *args, **kwargs):
-        url = urls_proc.pop(0)
-        pending_jobs_dict[f"job-{url}"] = {"url": url, "submitted_at": time.time()}
-        return
-
-    mock_submit.side_effect = submit_side_effect
-    mock_poll.side_effect = StatusPollError("persistent failure")
-
-    results, callback = _collect_result()
-
-    run_archive_workflow(
-        mock_client,
-        ["http://a.com"],
-        0,
-        {},
-        on_result=callback,
-    )
-
-    assert results == [
-        ArchiveResult(
-            url="http://a.com",
-            status="failed",
-            archive_url=None,
-            error_code="poll_failure",
-            job_id="job-http://a.com",
-        )
-    ]
+    assert result == ArchiveResult("http://doomed.com", "failed", None, "submit_failed", None)
 
 
 # --- Requeue-then-success test ---
@@ -942,15 +490,9 @@ def test_callback_requeue_then_success_produces_one_record(mock_sleep):
         [{"status": "success", "job_id": "job-2", "timestamp": "20250101000000"}],
     ]
 
-    results, callback = _collect_result()
+    results = []
 
-    run_archive_workflow(
-        mock_client,
-        ["http://retry-me.com"],
-        0,
-        {},
-        on_result=callback,
-    )
+    run_archive_workflow(mock_client, ["http://retry-me.com"], 0, {}, on_result=results.append)
 
     assert len(results) == 1
     assert results[0] == ArchiveResult(
@@ -987,19 +529,12 @@ def test_workflow_backs_off_when_the_pending_limit_blocks_submission(mock_sleep)
 
 
 @pytest.mark.parametrize("batch_statuses", [[], [{"message": "No statuses found"}]])
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-def test_poll_times_out_job_omitted_from_batch(mock_sleep, batch_statuses):
-    client = mock.Mock()
-    client.check_status_batch.return_value = batch_statuses
+def test_poll_times_out_job_omitted_from_batch(batch_statuses):
     url = "https://example.com"
-    pending_jobs = {"job": {"url": url, "submitted_at": time.time() - 60}}
-    results = []
 
-    outcome = _poll(client, pending_jobs, {}, 3, 30, on_result=results.append)
+    outcomes = _poll_once(batch_statuses, {"job": _pending(url, age=60)}, job_timeout_sec=30)
 
-    assert outcome == ([], [url], [])
-    assert results == [ArchiveResult(url, "failed", None, "timeout", "job")]
-    assert pending_jobs == {}
+    assert outcomes == {"job": _failed(url, "job", "timeout")}
 
 
 @pytest.mark.parametrize(
@@ -1007,23 +542,18 @@ def test_poll_times_out_job_omitted_from_batch(mock_sleep, batch_statuses):
     [
         (
             {"status": "success", "timestamp": "20250101000000"},
-            (["https://example.com"], [], []),
+            _succeeded("https://example.com", "job"),
         ),
-        (
-            {"status": "error", "status_ext": "error:job-failed"},
-            ([], [], ["https://example.com"]),
-        ),
+        ({"status": "error", "status_ext": "error:job-failed"}, REQUEUE),
     ],
     ids=["success", "transient-error"],
 )
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-def test_status_in_the_batch_wins_over_the_timeout(mock_sleep, row, expected):
-    client = mock.Mock()
-    client.check_status_batch.return_value = [{"job_id": "job", **row}]
-    pending_jobs = {"job": {"url": "https://example.com", "submitted_at": time.time() - 60}}
+def test_status_in_the_batch_wins_over_the_timeout(row, expected):
+    pending_jobs = {"job": _pending("https://example.com", age=60)}
 
-    assert _poll(client, pending_jobs, {}, 3, 30) == expected
-    assert pending_jobs == {}
+    outcomes = _poll_once([{"job_id": "job", **row}], pending_jobs, job_timeout_sec=30)
+
+    assert outcomes == {"job": expected}
 
 
 @mock.patch("wayback_machine_archiver.workflow.MAX_PENDING_JOBS", 1)
@@ -1048,75 +578,35 @@ def test_jobs_after_a_poll_give_up_get_the_full_failure_allowance(mock_sleep):
 
 
 @pytest.mark.parametrize("message", [None, 0, {}, ["RecursionError"]])
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-def test_non_string_error_message_preserves_error_code(mock_sleep, message):
-    client = mock.Mock()
-    client.check_status_batch.return_value = [
-        {
-            "job_id": "job",
-            "status": "error",
-            "status_ext": "error:not-found",
-            "message": message,
-        },
-    ]
+def test_non_string_error_message_preserves_error_code(message):
+    row = {"job_id": "job", "status": "error", "status_ext": "error:not-found", "message": message}
     url = "https://example.com"
-    pending_jobs = {"job": {"url": url, "submitted_at": time.time()}}
-    results = []
 
-    outcome = _poll(client, pending_jobs, {}, 3, 30, on_result=results.append)
+    outcomes = _poll_once([row], {"job": _pending(url)})
 
-    assert outcome == ([], [url], [])
-    assert results == [ArchiveResult(url, "failed", None, "error:not-found", "job")]
+    assert outcomes == {"job": _failed(url, "job", "error:not-found")}
 
 
-@pytest.mark.parametrize("invalid_row", [None, [], "pending", {"job_id": ["job"]}])
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-def test_poll_skips_malformed_status_rows(mock_sleep, invalid_row):
-    client = mock.Mock()
-    client.check_status_batch.return_value = [
-        invalid_row,
-        {"job_id": "job", "status": "success", "timestamp": "20260101000000"},
-    ]
+@pytest.mark.parametrize(
+    "status_ext_field",
+    [
+        {},
+        {"status_ext": None},
+        {"status_ext": []},
+        {"status_ext": {"detail": "x"}},
+        {"status_ext": 42},
+        {"status_ext": False},
+    ],
+    ids=["absent", "null", "list", "object", "int", "false"],
+)
+def test_error_without_a_usable_status_ext_reports_unknown_error(status_ext_field):
+    """Absent, null and non-string codes all mean SPN2 gave no usable code."""
+    row = {"job_id": "job", "status": "error", "message": "no code given", **status_ext_field}
     url = "https://example.com"
-    pending_jobs = {"job": {"url": url, "submitted_at": time.time()}}
 
-    assert _poll(client, pending_jobs, {}, 3, 30) == ([url], [], [])
+    outcomes = _poll_once([row], {"job": _pending(url)})
 
-
-@pytest.mark.parametrize("status_ext", [[], {"detail": "unknown"}, 42, False])
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-def test_poll_normalizes_malformed_error_codes(mock_sleep, status_ext):
-    client = mock.Mock()
-    client.check_status_batch.return_value = [
-        {"job_id": "job", "status": "error", "status_ext": status_ext},
-    ]
-    url = "https://example.com"
-    pending_jobs = {"job": {"url": url, "submitted_at": time.time()}}
-    results = []
-
-    outcome = _poll(client, pending_jobs, {}, 3, 30, on_result=results.append)
-
-    assert outcome == ([], [url], [])
-    assert results == [ArchiveResult(url, "failed", None, "error:unknown", "job")]
-    assert pending_jobs == {}
-
-
-@pytest.mark.parametrize("status_ext_field", [{}, {"status_ext": None}])
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-def test_error_without_status_ext_reports_unknown_error(mock_sleep, status_ext_field):
-    """An absent and an explicit null status_ext produce the same result."""
-    client = mock.Mock()
-    client.check_status_batch.return_value = [
-        {"job_id": "job", "status": "error", "message": "no code given", **status_ext_field}
-    ]
-    url = "https://example.com"
-    pending_jobs = {"job": {"url": url, "submitted_at": time.time()}}
-    results = []
-
-    outcome = _poll(client, pending_jobs, {}, 3, 30, on_result=results.append)
-
-    assert outcome == ([], [url], [])
-    assert results == [ArchiveResult(url, "failed", None, "error:unknown", "job")]
+    assert outcomes == {"job": _failed(url, "job", "error:unknown")}
 
 
 @mock.patch("wayback_machine_archiver.workflow.time.sleep")
@@ -1145,19 +635,14 @@ def test_workflow_passes_api_params_to_every_submission(mock_sleep):
         "error:max-daily-bandwidth-host",
     ],
 )
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-def test_daily_bandwidth_limits_fail_with_a_specific_message(mock_sleep, caplog, status_ext):
+def test_daily_bandwidth_limits_fail_with_a_specific_message(caplog, status_ext):
     """The SPN2 doc lists these quota codes; retrying within a run cannot help."""
-    client = mock.Mock()
-    client.check_status_batch.return_value = [
-        {"job_id": "job", "status": "error", "status_ext": status_ext, "message": "limit"}
-    ]
-    pending_jobs = {"job": {"url": "http://a.com", "submitted_at": time.time()}}
+    row = {"job_id": "job", "status": "error", "status_ext": status_ext, "message": "limit"}
 
     with caplog.at_level(logging.ERROR):
-        outcome = _poll(client, pending_jobs, {}, 3, 7200)
+        outcomes = _poll_once([row], {"job": _pending("http://a.com")})
 
-    assert outcome == ([], ["http://a.com"], [])
+    assert outcomes == {"job": _failed("http://a.com", "job", status_ext)}
     assert PERMANENT_ERROR_MESSAGES[status_ext] in caplog.text
 
 
@@ -1171,25 +656,17 @@ def test_daily_bandwidth_limits_fail_with_a_specific_message(mock_sleep, caplog,
         {"timestamp": "20250100000000"},
     ],
 )
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-def test_success_without_usable_timestamp_links_to_newest_capture(mock_sleep, timestamp_field):
+def test_success_without_usable_timestamp_links_to_newest_capture(timestamp_field):
     """SPN2 reported success, so the URL is archived; only the capture time is unknown."""
-    client = mock.Mock()
-    client.check_status_batch.return_value = [
-        {"job_id": "job", "status": "success", **timestamp_field}
-    ]
     url = "https://example.com/page"
-    pending_jobs = {"job": {"url": url, "submitted_at": time.time()}}
-    results = []
 
-    outcome = _poll(client, pending_jobs, {}, 3, 30, on_result=results.append)
+    outcomes = _poll_once(
+        [{"job_id": "job", "status": "success", **timestamp_field}], {"job": _pending(url)}
+    )
 
-    assert outcome == ([url], [], [])
-    assert results == [
-        ArchiveResult(
-            url, "success", "https://web.archive.org/web/https://example.com/page", None, "job"
-        )
-    ]
+    assert outcomes == {
+        "job": ArchiveResult(url, "success", f"https://web.archive.org/web/{url}", None, "job")
+    }
 
 
 # --- Stale status after resubmission ---
@@ -1208,118 +685,94 @@ def _utc_stamp(epoch):
     return time.strftime("%Y%m%d%H%M%S", time.gmtime(epoch))
 
 
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-def test_stale_success_with_an_earlier_capture_keeps_the_job_pending(mock_sleep, stale_checks_on):
+def test_stale_success_with_an_earlier_capture_keeps_the_job_pending(stale_checks_on):
     """kaon, 2026-11-17: a 16:59 resubmit instantly reported the 14:27 capture."""
     submitted_at = time.time()
     earlier = _utc_stamp(submitted_at - 3 * 3600)
-    client = mock.Mock()
-    client.check_status_batch.return_value = [
-        {"job_id": "job", "status": "success", "timestamp": earlier}
-    ]
     url = "https://example.com/page"
     pending_jobs = {"job": {"url": url, "submitted_at": submitted_at}}
-    results = []
 
-    outcome = _poll(client, pending_jobs, {}, 3, 3600, on_result=results.append)
+    outcomes = _poll_once(
+        [{"job_id": "job", "status": "success", "timestamp": earlier}],
+        pending_jobs,
+        job_timeout_sec=3600,
+    )
 
-    assert outcome == ([], [], [])
-    assert results == []
+    assert outcomes == {}
     assert pending_jobs["job"]["earlier_archive_url"] == (
         f"https://web.archive.org/web/{earlier}/{url}"
     )
 
 
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-def test_stale_success_then_fresh_success_reports_the_fresh_capture(mock_sleep, stale_checks_on):
-    submitted_at = time.time()
-    earlier, fresh = _utc_stamp(submitted_at - 3 * 3600), _utc_stamp(submitted_at + 20)
+def test_stale_success_then_fresh_success_reports_the_fresh_capture(virtual_clock, stale_checks_on):
+    virtual_clock.now = 1_800_000_000.0
+    earlier = _utc_stamp(virtual_clock.now - 3 * 3600)
+    fresh = _utc_stamp(virtual_clock.now + 20)
     client = mock.Mock()
+    client.submit_capture.return_value = "job"
     client.check_status_batch.side_effect = [
         [{"job_id": "job", "status": "success", "timestamp": earlier}],
         [{"job_id": "job", "status": "pending"}],
         [{"job_id": "job", "status": "success", "timestamp": fresh}],
     ]
     url = "https://example.com/page"
-    pending_jobs = {"job": {"url": url, "submitted_at": submitted_at}}
     results = []
 
-    for _ in range(3):
-        _poll(client, pending_jobs, {}, 3, 3600, on_result=results.append)
+    run_archive_workflow(client, [url], 0, {}, on_result=results.append)
 
-    assert results == [
-        ArchiveResult(url, "success", f"https://web.archive.org/web/{fresh}/{url}", None, "job")
-    ]
-    assert pending_jobs == {}
+    assert results == [_succeeded(url, "job", fresh)]
 
 
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
 def test_stale_success_that_never_refreshes_reports_the_earlier_capture_at_timeout(
-    mock_sleep, stale_checks_on
+    stale_checks_on,
 ):
     """The page is archived even if SPN2 never reports a new result."""
     submitted_at = time.time() - 4000
     earlier = _utc_stamp(submitted_at - 3 * 3600)
-    client = mock.Mock()
-    client.check_status_batch.return_value = [
-        {"job_id": "job", "status": "success", "timestamp": earlier}
-    ]
     url = "https://example.com/page"
     pending_jobs = {"job": {"url": url, "submitted_at": submitted_at}}
-    results = []
 
-    outcome = _poll(client, pending_jobs, {}, 3, 3600, on_result=results.append)
+    outcomes = _poll_once(
+        [{"job_id": "job", "status": "success", "timestamp": earlier}],
+        pending_jobs,
+        job_timeout_sec=3600,
+    )
 
-    assert outcome == ([url], [], [])
-    assert results == [
-        ArchiveResult(url, "success", f"https://web.archive.org/web/{earlier}/{url}", None, "job")
-    ]
+    assert outcomes == {"job": _succeeded(url, "job", earlier)}
 
 
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-def test_capture_within_clock_skew_of_the_submit_is_fresh(mock_sleep, stale_checks_on):
+def test_capture_within_clock_skew_of_the_submit_is_fresh(stale_checks_on):
     submitted_at = time.time()
     slightly_early = _utc_stamp(submitted_at - 30)
-    client = mock.Mock()
-    client.check_status_batch.return_value = [
-        {"job_id": "job", "status": "success", "timestamp": slightly_early}
-    ]
-    pending_jobs = {"job": {"url": "https://example.com", "submitted_at": submitted_at}}
+    url = "https://example.com"
 
-    outcome = _poll(client, pending_jobs, {}, 3, 3600)
+    outcomes = _poll_once(
+        [{"job_id": "job", "status": "success", "timestamp": slightly_early}],
+        {"job": {"url": url, "submitted_at": submitted_at}},
+        job_timeout_sec=3600,
+    )
 
-    assert outcome == (["https://example.com"], [], [])
+    assert outcomes == {"job": _succeeded(url, "job", slightly_early)}
 
 
 @pytest.mark.parametrize("status_ext", ["error:job-failed", "error:not-found"])
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-def test_stale_error_right_after_submit_is_ignored(mock_sleep, stale_checks_on, status_ext):
+def test_stale_error_right_after_submit_is_ignored(stale_checks_on, status_ext):
     """kaon, 2026-11-17: a 14:27:00 resubmit reported the 10:52 error in the same second."""
-    client = mock.Mock()
-    client.check_status_batch.return_value = [
-        {"job_id": "job", "status": "error", "status_ext": status_ext, "message": "old"}
-    ]
-    pending_jobs = {"job": {"url": "https://example.com", "submitted_at": time.time()}}
+    row = {"job_id": "job", "status": "error", "status_ext": status_ext, "message": "old"}
     retries = {}
 
-    outcome = _poll(client, pending_jobs, retries, 3, 3600)
+    outcomes = _poll_once([row], {"job": _pending("https://example.com")}, retries)
 
-    assert outcome == ([], [], [])
-    assert "job" in pending_jobs
+    assert outcomes == {}
     assert retries == {}
 
 
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-def test_error_after_the_stale_window_is_handled(mock_sleep, stale_checks_on):
-    client = mock.Mock()
-    client.check_status_batch.return_value = [
-        {"job_id": "job", "status": "error", "status_ext": "error:job-failed", "message": "new"}
-    ]
-    pending_jobs = {"job": {"url": "https://example.com", "submitted_at": time.time() - 30}}
+def test_error_after_the_stale_window_is_handled(stale_checks_on):
+    row = {"job_id": "job", "status": "error", "status_ext": "error:job-failed", "message": "new"}
 
-    outcome = _poll(client, pending_jobs, {}, 3, 3600)
+    outcomes = _poll_once([row], {"job": _pending("https://example.com", age=30)})
 
-    assert outcome == ([], [], ["https://example.com"])
+    assert outcomes == {"job": REQUEUE}
 
 
 # --- Rate limiting ---
