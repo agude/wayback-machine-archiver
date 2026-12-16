@@ -24,10 +24,14 @@ def _url_strategy() -> st.SearchStrategy[str]:
     )
 
 
-@given(urls=st.sets(st.text(max_size=100), max_size=20))
-def test_filter_valid_urls_is_idempotent_and_returns_only_http_urls(urls: set[str]) -> None:
+@given(valid_url=_url_strategy(), other_inputs=st.sets(st.text(max_size=100), max_size=20))
+def test_filter_valid_urls_is_idempotent_and_returns_only_http_urls(
+    valid_url: str, other_inputs: set[str]
+) -> None:
+    urls = other_inputs | {valid_url}
     filtered_urls = archiver._filter_valid_urls(urls)
 
+    assert valid_url in filtered_urls
     assert archiver._filter_valid_urls(filtered_urls) == filtered_urls
     assert filtered_urls <= urls
     for url in filtered_urls:
