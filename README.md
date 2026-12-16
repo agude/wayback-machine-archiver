@@ -80,6 +80,13 @@ archiver https://alexgude.com --capture-screenshot --if-not-archived-within 10d
 archiver --sitemaps https://alexgude.com/sitemaps.xml --archive-sitemap-also
 ```
 
+**Save the logs to a file:**
+(Logs go to standard error; `--log` sets the level. `2>>` appends to the
+file, as `--log-to-file` did; `2>` replaces it on every run.)
+```bash
+archiver --log INFO --sitemaps https://alexgude.com/sitemap.xml 2>> archiver.log
+```
+
 ## Authentication (Required)
 
 As of version 3.0.0, this tool requires authentication with the Internet

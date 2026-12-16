@@ -574,18 +574,16 @@ def test_json_filtered_urls_not_in_output(
 
 @mock.patch("wayback_machine_archiver.workflow.time.sleep")
 @mock.patch("wayback_machine_archiver.clients.time.sleep")
-def test_json_with_log_to_file(
+def test_json_keeps_logs_on_stderr(
     _mock_client_sleep,
     _mock_workflow_sleep,
     cli_args,
     mock_credentials,
     requests_mock,
     capsys,
-    tmp_path,
 ):
-    """With --json and --log-to-file, JSONL goes to stdout and logs go to the file."""
-    url_to_archive = "http://log-file-test.com"
-    log_file = tmp_path / "test.log"
+    """At INFO, stdout holds only JSONL; the logs go to stderr."""
+    url_to_archive = "http://log-stream-test.com"
 
     requests_mock.post(
         SPN2Client.SAVE_URL,
@@ -598,7 +596,7 @@ def test_json_with_log_to_file(
         status_code=200,
     )
 
-    # Reset root logger so basicConfig can reconfigure with a file handler.
+    # Reset the root logger so basicConfig binds a handler to the captured stderr.
     root_logger = logging.getLogger()
     original_handlers = root_logger.handlers[:]
     root_logger.handlers.clear()
@@ -609,8 +607,6 @@ def test_json_with_log_to_file(
             "--json",
             "--log",
             "INFO",
-            "--log-to-file",
-            str(log_file),
             "--capture-cookie",
             SECRET_COOKIE,
             url_to_archive,
@@ -628,9 +624,8 @@ def test_json_with_log_to_file(
     assert record["url"] == url_to_archive
     assert record["status"] == "success"
 
-    log_contents = log_file.read_text()
-    assert url_to_archive in log_contents
-    assert SECRET_COOKIE not in log_contents
+    assert url_to_archive in captured.err
+    assert SECRET_COOKIE not in captured.err
 
 
 # --- Input source failures ---

@@ -36,54 +36,9 @@ def test_log_level(
     main()
     mock_basic_config.assert_called_once_with(
         level=expected_level,
-        filename=None,
         format=EXPECTED_LOG_FORMAT,
         datefmt=EXPECTED_LOG_DATEFMT,
     )
-
-
-@mock.patch("wayback_machine_archiver.archiver.run_archive_workflow", return_value=(0, 0))
-@mock.patch("wayback_machine_archiver.archiver.logging.basicConfig")
-def test_log_to_file(mock_basic_config, mock_workflow, cli_args, mock_credentials):
-    """Verify that --log-to-file passes the filename to the logging config."""
-    log_file = "archive.log"
-    cli_args(["archiver", "http://test.com", "--log-to-file", log_file])
-    main()
-    mock_basic_config.assert_called_once_with(
-        level=logging.WARNING,
-        filename=log_file,
-        format=EXPECTED_LOG_FORMAT,
-        datefmt=EXPECTED_LOG_DATEFMT,
-    )
-
-
-@pytest.mark.parametrize(
-    ("extra_args", "expects_warning"),
-    [(["--log-to-file", "archive.log"], True), ([], False)],
-    ids=["log-to-file", "no-log-to-file"],
-)
-@mock.patch("wayback_machine_archiver.archiver.run_archive_workflow", return_value=(0, 0))
-@mock.patch("wayback_machine_archiver.archiver.logging.basicConfig")
-def test_log_to_file_prints_a_deprecation_warning_on_stderr(
-    mock_basic_config,
-    mock_workflow,
-    extra_args,
-    expects_warning,
-    cli_args,
-    mock_credentials,
-    capsys,
-):
-    """The warning bypasses logging, so it reaches the terminal while logs go to the file."""
-    cli_args(["archiver", "http://test.com", *extra_args])
-    main()
-
-    stderr = capsys.readouterr().err
-    if not expects_warning:
-        assert "deprecated" not in stderr
-        return
-    assert "--log-to-file is deprecated" in stderr
-    assert "6.0.0" in stderr
-    assert "2>> FILE" in stderr
 
 
 # --- Tests for rate limiting ---

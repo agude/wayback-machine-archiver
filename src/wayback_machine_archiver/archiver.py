@@ -214,16 +214,8 @@ def main() -> None:
     parser = create_parser()
     args = parser.parse_args()
 
-    if args.log_file:
-        # Printed, not logged: logging is about to write to that file.
-        print(
-            "warning: --log-to-file is deprecated and will be removed in 6.0.0; "
-            "append stderr to the file instead: archiver ... 2>> FILE",
-            file=sys.stderr,
-        )
     logging.basicConfig(
         level=args.log_level,
-        filename=args.log_file,
         format="%(asctime)s %(levelname)s %(message)s",
         datefmt="%Y-%m-%dT%H:%M:%S%z",
     )

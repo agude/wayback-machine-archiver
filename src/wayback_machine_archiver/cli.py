@@ -73,12 +73,6 @@ def create_parser() -> argparse.ArgumentParser:
         ],
     )
     parser.add_argument(
-        "--log-to-file",
-        help="Deprecated; removed in 6.0.0. Append stderr to the file instead: 2>> FILE.",
-        dest="log_file",
-        default=None,
-    )
-    parser.add_argument(
         "--archive-sitemap-also",
         help="Submits the URL of the sitemap itself to be archived.",
         dest="archive_sitemap",
