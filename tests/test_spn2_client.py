@@ -47,39 +47,33 @@ def test_spn2_client_submit_capture(requests_mock, session, api_params):
     assert request.url == SPN2Client.SAVE_URL
     assert f"LOW {access_key}:{secret_key}" == request.headers["Authorization"]
 
-    expected_payload = {"url": url_to_archive}
-    if api_params:
-        expected_payload.update(api_params)
-    expected_body = urllib.parse.urlencode(expected_payload)
-    assert request.text == expected_body
+    expected_fields = {"url": [url_to_archive]}
+    for name, value in (api_params or {}).items():
+        expected_fields[name] = [str(value)]
+    assert urllib.parse.parse_qs(request.text, keep_blank_values=True) == expected_fields
 
 
 def test_check_status_batch_chunks_large_requests(requests_mock, session):
     """
-    Verify that check_status_batch splits job_ids into chunks of
-    BATCH_STATUS_CHUNK_SIZE and combines the results.
+    Verify that check_status_batch sends the job IDs in order, in chunks of at
+    most BATCH_STATUS_CHUNK_SIZE, and returns every chunk's rows in order.
     """
-    access_key = "test-access"
-    secret_key = "test-secret"
-
-    num_jobs = BATCH_STATUS_CHUNK_SIZE + 3
+    num_jobs = 2 * BATCH_STATUS_CHUNK_SIZE + 3
     job_ids = [f"job-{i}" for i in range(num_jobs)]
 
-    chunk1_response = [
-        {"job_id": f"job-{i}", "status": "pending"} for i in range(BATCH_STATUS_CHUNK_SIZE)
-    ]
-    chunk2_response = [
-        {"job_id": f"job-{i}", "status": "pending"}
-        for i in range(BATCH_STATUS_CHUNK_SIZE, num_jobs)
-    ]
+    def echo_rows(request, context):
+        chunk = urllib.parse.parse_qs(request.text)["job_ids"][0].split(",")
+        return [{"job_id": job_id, "status": "pending"} for job_id in chunk]
 
-    requests_mock.post(
-        SPN2Client.STATUS_URL,
-        [{"json": chunk1_response}, {"json": chunk2_response}],
-    )
+    status = requests_mock.post(SPN2Client.STATUS_URL, json=echo_rows)
 
-    client = SPN2Client(session=session, access_key=access_key, secret_key=secret_key)
+    client = SPN2Client(session=session, access_key="test-access", secret_key="test-secret")
     results = client.check_status_batch(job_ids)
 
-    assert len(results) == num_jobs
-    assert requests_mock.call_count == 2
+    chunks = [
+        urllib.parse.parse_qs(request.text)["job_ids"][0].split(",")
+        for request in status.request_history
+    ]
+    assert all(len(chunk) <= BATCH_STATUS_CHUNK_SIZE for chunk in chunks)
+    assert [job_id for chunk in chunks for job_id in chunk] == job_ids
+    assert [row["job_id"] for row in results] == job_ids
