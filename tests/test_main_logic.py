@@ -682,6 +682,10 @@ REJECTED_XML = {
     "entity": '<!DOCTYPE urlset [<!ENTITY x "y">]>' + URLSET.format(""),
     "unknown-encoding": '<?xml version="1.0" encoding="no-such-codec"?>' + URLSET.format(""),
     "utf32-on-ascii": '<?xml version="1.0" encoding="UTF-32"?>' + URLSET.format(""),
+    # Well-formed XML that is not a sitemap: a server's error page or an
+    # object store's access error, served in place of the sitemap.
+    "html-error-page": "<html><body>Service unavailable</body></html>",
+    "access-denied": "<Error><Code>AccessDenied</Code></Error>",
 }
 
 
@@ -700,6 +704,18 @@ def test_rejected_xml_fails_the_run_after_good_sibling(
     assert code == 1
     assert submitted == [GOOD_PAGE]
     assert [(r["url"], r["status"]) for r in records] == [(GOOD_PAGE, "success")]
+
+
+def test_empty_sitemap_is_not_a_failure(spn2_success, cli_args, mock_credentials, capsys, tmp_path):
+    """Compatibility: a sitemap with no pages is valid and archives nothing."""
+    empty = tmp_path / "empty.xml"
+    empty.write_text("<urlset/>")
+
+    code, submitted, records = _run_main(
+        spn2_success, cli_args, capsys, "--sitemaps", f"file://{empty}"
+    )
+
+    assert (code, submitted, records) == (0, [], [])
 
 
 def test_missing_url_list_fails_the_run(spn2_success, cli_args, mock_credentials, capsys, tmp_path):

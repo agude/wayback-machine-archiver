@@ -13,8 +13,13 @@ from . import REQUEST_TIMEOUT
 
 LOCAL_PREFIX = "file://"
 MAX_SITEMAP_INDEX_DEPTH = 5
+SITEMAP_ROOT_TAGS = frozenset({"urlset", "sitemapindex"})
 
 __all__ = ["LOCAL_PREFIX", "SitemapScan", "process_sitemaps", "sitemap_is_local"]
+
+
+class NotASitemapError(ValueError):
+    """Well-formed XML whose root element is not urlset or sitemapindex."""
 
 
 class SitemapScan(NamedTuple):
@@ -50,19 +55,15 @@ def sitemap_is_local(sitemap_url: str) -> bool:
     return sitemap_url.startswith(LOCAL_PREFIX)
 
 
-def _is_sitemap_index(root: Element, namespace: str) -> bool:
-    """Check if the root element is a sitemapindex."""
-    tag = root.tag.removeprefix(namespace)
-    return tag == "sitemapindex"
-
-
 def extract_urls_from_sitemap(sitemap_bytes: bytes) -> tuple[set[str], set[str]]:
     """Parse XML sitemap bytes and extract page URLs and child sitemap URLs.
 
     Returns (page_urls, child_sitemap_urls). For a regular urlset sitemap,
     child_sitemap_urls is empty. For a sitemapindex, page_urls is empty.
     Raises ParseError for malformed XML or an unusable encoding declaration,
-    and DefusedXmlException for forbidden XML features such as entities.
+    DefusedXmlException for forbidden XML features such as entities, and
+    NotASitemapError for any other root element, such as an HTML error page
+    served in place of the sitemap. The root may carry any namespace.
     """
     try:
         root = ET.fromstring(sitemap_bytes)
@@ -72,6 +73,9 @@ def extract_urls_from_sitemap(sitemap_bytes: bytes) -> tuple[set[str], set[str]]
         # expat raises these for an unknown or multi-byte encoding declaration.
         raise ParseError(f"unusable XML encoding: {e}") from e
     namespace = get_namespace(root)
+    root_tag = root.tag.removeprefix(namespace)
+    if root_tag not in SITEMAP_ROOT_TAGS:
+        raise NotASitemapError(f"root element is <{root_tag}>, not <urlset> or <sitemapindex>")
     loc_nodes = root.findall(f".//{namespace}loc")
     urls = set()
     for node in loc_nodes:
@@ -80,7 +84,7 @@ def extract_urls_from_sitemap(sitemap_bytes: bytes) -> tuple[set[str], set[str]]
             if url:
                 urls.add(url)
 
-    if _is_sitemap_index(root, namespace):
+    if root_tag == "sitemapindex":
         return set(), urls
     return urls, set()
 
@@ -159,6 +163,9 @@ def process_sitemaps(
                 "Failed to parse sitemap from '%s'. The content is not valid XML. Please ensure the URL points directly to a sitemap.xml file. Skipping this sitemap.",
                 sitemap_url,
             )
+        except NotASitemapError as e:
+            failed_sources += 1
+            logging.error("Rejected '%s': it is not a sitemap (%s). Skipping.", sitemap_url, e)
         except DefusedXmlException as e:
             failed_sources += 1
             logging.error(

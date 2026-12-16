@@ -1,7 +1,10 @@
 """Sitemap reading and parsing: local files, URI classification, and XML extraction."""
 
+import pytest
+
 from wayback_machine_archiver.sitemaps import (
     LOCAL_PREFIX,
+    NotASitemapError,
     extract_urls_from_sitemap,
     sitemap_is_local,
 )
@@ -98,6 +101,32 @@ def test_sitemap_loc_trims_surrounding_whitespace():
     </urlset>"""
 
     assert extract_urls_from_sitemap(sitemap) == ({"https://example.com/"}, set())
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        b"<urlset/>",
+        b'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"/>',
+        b'<sitemapindex xmlns="urn:example:other"/>',
+    ],
+    ids=["no-namespace", "sitemaps-namespace", "other-namespace"],
+)
+def test_sitemap_roots_are_accepted_in_any_namespace(document):
+    assert extract_urls_from_sitemap(document) == (set(), set())
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        b"<html><body>Service unavailable</body></html>",
+        b'<rss xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"/>',
+    ],
+    ids=["html", "sitemaps-namespace-wrong-root"],
+)
+def test_other_roots_are_not_sitemaps(document):
+    with pytest.raises(NotASitemapError):
+        extract_urls_from_sitemap(document)
 
 
 # --- sitemap_is_local ---
