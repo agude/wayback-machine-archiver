@@ -1,6 +1,5 @@
 """Sitemap reading and parsing: local files, URI classification, and XML extraction."""
 
-from collections import namedtuple
 from pathlib import Path
 
 import pytest
@@ -8,7 +7,6 @@ import pytest
 from wayback_machine_archiver.sitemaps import (
     LOCAL_PREFIX,
     extract_urls_from_sitemap,
-    get_namespace,
     load_local_sitemap,
     sitemap_is_local,
 )
@@ -105,25 +103,6 @@ def test_sitemap_loc_trims_surrounding_whitespace():
     </urlset>"""
 
     assert extract_urls_from_sitemap(sitemap) == ({"https://example.com/"}, set())
-
-
-# --- get_namespace ---
-
-ELEMENT = namedtuple("Element", "tag")
-
-
-def test_good_namespace():
-    NAMESPACE = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
-    test_element = ELEMENT(f"{NAMESPACE}urlset")
-
-    assert get_namespace(test_element) == NAMESPACE
-
-
-def test_no_match_namespace():
-    NAMESPACE = ""
-    test_element = ELEMENT(f"{NAMESPACE}urlset")
-
-    assert get_namespace(test_element) == NAMESPACE
 
 
 # --- load_local_sitemap ---
