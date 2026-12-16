@@ -1,3 +1,4 @@
+import sys
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 
@@ -27,3 +28,36 @@ def virtual_clock(monkeypatch: pytest.MonkeyPatch) -> VirtualClock:
     monkeypatch.setattr(workflow, "time", virtual_time)
     monkeypatch.setattr(clients, "time", virtual_time)
     return clock
+
+
+DUMMY_CREDENTIALS = "dummy_key"
+CREDENTIAL_ENV_VARS = ("INTERNET_ARCHIVE_ACCESS_KEY", "INTERNET_ARCHIVE_SECRET_KEY")
+
+
+@pytest.fixture
+def cli_args(monkeypatch):
+    """Set sys.argv for a main() call."""
+
+    def _set(args):
+        monkeypatch.setattr(sys, "argv", args)
+
+    return _set
+
+
+@pytest.fixture
+def mock_credentials(monkeypatch) -> str:
+    """Supply dummy Internet Archive keys; returns the value used for both."""
+    monkeypatch.setattr(
+        "wayback_machine_archiver.archiver.os.getenv",
+        lambda key, default=None: DUMMY_CREDENTIALS if key in CREDENTIAL_ENV_VARS else default,
+    )
+    return DUMMY_CREDENTIALS
+
+
+@pytest.fixture
+def mock_no_credentials(monkeypatch):
+    """Report both Internet Archive keys as missing."""
+    monkeypatch.setattr(
+        "wayback_machine_archiver.archiver.os.getenv",
+        lambda key, default=None: default,
+    )

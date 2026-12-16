@@ -4,7 +4,6 @@ import contextlib
 import json
 import logging
 import os
-import sys
 from datetime import datetime, timezone
 from unittest import mock
 
@@ -27,32 +26,9 @@ def _no_stale_status_checks(monkeypatch):
 
 
 # Test constants
-DUMMY_CREDENTIALS = "dummy_key"
 TEST_JOB_ID = "test-job-123"
 TEST_TIMESTAMP = "20250115120000"
 EXTRACTED_PAGE_URL = "https://example.com/page1"
-
-
-@pytest.fixture
-def cli_args(monkeypatch):
-    """Fixture to safely set sys.argv for CLI tests."""
-
-    def _set(args):
-        monkeypatch.setattr(sys, "argv", args)
-
-    return _set
-
-
-CREDENTIAL_ENV_VARS = ("INTERNET_ARCHIVE_ACCESS_KEY", "INTERNET_ARCHIVE_SECRET_KEY")
-
-
-@pytest.fixture
-def mock_credentials(monkeypatch):
-    """Mock environment credentials for Internet Archive API."""
-    monkeypatch.setattr(
-        "wayback_machine_archiver.archiver.os.getenv",
-        lambda key, default=None: DUMMY_CREDENTIALS if key in CREDENTIAL_ENV_VARS else default,
-    )
 
 
 # --- Tests for URL gathering and shuffling ---
@@ -192,7 +168,7 @@ def test_main_end_to_end_with_mocked_timing(
     assert submit_request.method == "POST"
     assert submit_request.url == SPN2Client.SAVE_URL
     assert "url=http" in submit_request.text
-    assert f"LOW {DUMMY_CREDENTIALS}:{DUMMY_CREDENTIALS}" in submit_request.headers["Authorization"]
+    assert f"LOW {mock_credentials}:{mock_credentials}" in submit_request.headers["Authorization"]
 
     # Second call should be the status check
     status_request = history[1]

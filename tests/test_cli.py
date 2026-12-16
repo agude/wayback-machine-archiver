@@ -1,7 +1,6 @@
 """Tests for CLI argument parsing logic."""
 
 import logging
-import sys
 from unittest import mock
 
 import pytest
@@ -12,38 +11,8 @@ from wayback_machine_archiver.cli import JS_TIMEOUT_MAX, JS_TIMEOUT_MIN, create_
 from wayback_machine_archiver.sitemaps import SitemapScan
 
 # Test constants
-DUMMY_CREDENTIALS = "dummy_key"
-CREDENTIAL_ENV_VARS = ("INTERNET_ARCHIVE_ACCESS_KEY", "INTERNET_ARCHIVE_SECRET_KEY")
 EXPECTED_LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
 EXPECTED_LOG_DATEFMT = "%Y-%m-%dT%H:%M:%S%z"
-
-
-@pytest.fixture
-def cli_args(monkeypatch):
-    """Fixture to safely set sys.argv for CLI tests."""
-
-    def _set(args):
-        monkeypatch.setattr(sys, "argv", args)
-
-    return _set
-
-
-@pytest.fixture
-def mock_credentials(monkeypatch):
-    """Mock environment credentials for Internet Archive API."""
-    monkeypatch.setattr(
-        "wayback_machine_archiver.archiver.os.getenv",
-        lambda key, default=None: DUMMY_CREDENTIALS if key in CREDENTIAL_ENV_VARS else default,
-    )
-
-
-@pytest.fixture
-def mock_no_credentials(monkeypatch):
-    """Mock missing environment credentials."""
-    monkeypatch.setattr(
-        "wayback_machine_archiver.archiver.os.getenv",
-        lambda key, default=None: default,
-    )
 
 
 # --- Tests for logging configuration ---
