@@ -201,6 +201,48 @@ def test_main_end_to_end_with_mocked_timing(
     assert TEST_JOB_ID in status_request.text
 
 
+SECRET_COOKIE = "session=cookie-value-7f3a9c2e"
+
+
+@pytest.mark.parametrize("log_level", [logging.DEBUG, logging.INFO], ids=["DEBUG", "INFO"])
+@mock.patch("wayback_machine_archiver.workflow.time.sleep")
+@mock.patch("wayback_machine_archiver.clients.time.sleep")
+def test_capture_cookie_reaches_post_body_but_not_logs(
+    _mock_client_sleep,
+    _mock_workflow_sleep,
+    log_level,
+    cli_args,
+    mock_credentials,
+    requests_mock,
+    caplog,
+):
+    from urllib.parse import parse_qs
+
+    requests_mock.post(SPN2Client.SAVE_URL, json={"job_id": TEST_JOB_ID})
+    requests_mock.post(
+        SPN2Client.STATUS_URL,
+        json=[{"status": "success", "job_id": TEST_JOB_ID, "timestamp": TEST_TIMESTAMP}],
+    )
+    cli_args(
+        [
+            "archiver",
+            "--log",
+            logging.getLevelName(log_level),
+            "--capture-cookie",
+            SECRET_COOKIE,
+            "http://cookie-test.com",
+        ]
+    )
+
+    with caplog.at_level(log_level):
+        main()
+
+    submit_form = parse_qs(requests_mock.request_history[0].text)
+    assert submit_form["capture_cookie"] == [SECRET_COOKIE]
+    assert caplog.records
+    assert SECRET_COOKIE not in caplog.text
+
+
 # --- Tests for --archive-sitemap-also flag ---
 
 
@@ -652,6 +694,8 @@ def test_json_with_log_to_file(
             "INFO",
             "--log-to-file",
             str(log_file),
+            "--capture-cookie",
+            SECRET_COOKIE,
             url_to_archive,
         ]
     )
@@ -669,6 +713,7 @@ def test_json_with_log_to_file(
 
     log_contents = log_file.read_text()
     assert url_to_archive in log_contents
+    assert SECRET_COOKIE not in log_contents
 
 
 def test_session_identifies_itself_and_does_not_retry_429():

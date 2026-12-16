@@ -198,7 +198,8 @@ def main() -> None:
     api_params = _build_api_params(args)
 
     if api_params:
-        logging.info("Using the following API parameters: %s", api_params)
+        # Names only: values such as --capture-cookie are secrets.
+        logging.info("Using SPN2 API options: %s", ", ".join(sorted(api_params)))
 
     urls_to_archive = _gather_urls(args)
     urls_to_archive = _filter_valid_urls(urls_to_archive)
