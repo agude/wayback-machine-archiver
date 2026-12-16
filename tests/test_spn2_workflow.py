@@ -1407,3 +1407,85 @@ def test_submit_server_error_requeues_without_cooldown(mock_sleep):
 
     assert urls == ["http://a.com"]
     mock_sleep.assert_not_called()
+
+
+# --- Malformed submission replies ---
+
+GOOD_URL = "https://example.com/good"
+BAD_URL = "https://example.com/bad"
+GOOD_JOB_ID = "spn2-good"
+
+
+@pytest.mark.parametrize(
+    "bad_reply",
+    [
+        [],
+        {"job_id": ["spn2-x"]},
+        {"job_id": 5},
+        {"job_id": None},
+        {"job_id": ""},
+        {"job_id": "  "},
+        {},
+    ],
+    ids=["list", "list-id", "int-id", "null-id", "empty-id", "blank-id", "missing-id"],
+)
+def test_malformed_submit_reply_fails_only_its_url(requests_mock, virtual_clock, bad_reply):
+    from urllib.parse import parse_qs
+
+    from wayback_machine_archiver.clients import SPN2Client
+
+    def save(request, context):
+        url = parse_qs(request.text)["url"][0]
+        return {"job_id": GOOD_JOB_ID} if url == GOOD_URL else bad_reply
+
+    requests_mock.post(SPN2Client.SAVE_URL, json=save)
+    status = requests_mock.post(
+        SPN2Client.STATUS_URL,
+        json=[{"job_id": GOOD_JOB_ID, "status": "success", "timestamp": "20261215000000"}],
+    )
+    client = SPN2Client(session=requests.Session(), access_key="a", secret_key="s")
+    results = []
+
+    totals = run_archive_workflow(client, [BAD_URL, GOOD_URL], 0, {}, on_result=results.append)
+
+    bad_posts = [
+        r for r in requests_mock.request_history if r.url == SPN2Client.SAVE_URL and "bad" in r.text
+    ]
+    assert len(bad_posts) == workflow.MAX_SUBMISSION_ATTEMPTS
+    assert totals == (1, 1)
+    assert {(r.url, r.status, r.error_code) for r in results} == {
+        (BAD_URL, "failed", "submit_failed"),
+        (GOOD_URL, "success", None),
+    }
+    polled_ids = {parse_qs(r.text)["job_ids"][0] for r in status.request_history}
+    assert polled_ids == {GOOD_JOB_ID}
+
+
+def test_job_id_shared_by_two_active_urls_keeps_the_first(virtual_clock):
+    """A scripted client returns one ID for two URLs while the first is in flight."""
+    client = mock.Mock()
+    client.submit_capture.return_value = "spn2-shared"
+    polls = iter([[{"job_id": "spn2-shared", "status": "pending"}]] * 2)
+    client.check_status_batch.side_effect = lambda _ids: next(
+        polls, [{"job_id": "spn2-shared", "status": "success", "timestamp": "20261215000000"}]
+    )
+    results = []
+
+    totals = run_archive_workflow(
+        client, ["https://a.com", "https://b.com"], 0, {}, on_result=results.append
+    )
+
+    assert [r.url for r in results] == ["https://a.com", "https://b.com"]
+    assert totals == (2, 0)
+
+
+def test_job_id_reused_after_completion_is_accepted():
+    client = mock.Mock()
+    client.submit_capture.return_value = "spn2-shared"
+    pending_jobs = {}
+    urls = ["https://a.com"]
+
+    _submit_next_url(urls, client, pending_jobs, 0, {}, {})
+
+    assert pending_jobs["spn2-shared"]["url"] == "https://a.com"
+    assert urls == []

@@ -97,6 +97,7 @@ PERMANENT_ERROR_MESSAGES = {
 }
 
 # Workflow configuration constants
+MAX_SUBMISSION_ATTEMPTS = 3
 MAX_TRANSIENT_RETRIES = 3
 JOB_TIMEOUT_SEC = 3600  # 1 hour
 INITIAL_POLLING_WAIT = 5
@@ -188,7 +189,7 @@ def _submit_next_url(
     submission_attempts: dict[str, int],
     api_params: dict[str, str | int],
     *,
-    max_retries: int = 3,
+    max_retries: int = MAX_SUBMISSION_ATTEMPTS,
     on_result: ResultCallback = _NOOP_CALLBACK,
 ) -> str | None:
     """
@@ -237,6 +238,19 @@ def _submit_next_url(
     if not job_id:
         logging.warning(
             "Submission for %s was accepted but no job_id was returned. This can happen under high load or due to rate limits. Re-queuing for another attempt.",
+            url,
+        )
+        urls_to_process.append(url)
+        return None
+
+    active_job = pending_jobs.get(job_id)
+    if active_job is not None:
+        # Overwriting would orphan the first URL: it would never get a result.
+        logging.warning(
+            "SPN2 returned job_id %s for %s, but it is still tracking %s. Re-queuing %s.",
+            job_id,
+            url,
+            active_job["url"],
             url,
         )
         urls_to_process.append(url)

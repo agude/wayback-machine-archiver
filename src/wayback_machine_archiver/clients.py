@@ -9,6 +9,16 @@ from . import REQUEST_TIMEOUT
 BATCH_STATUS_CHUNK_SIZE = 50
 
 
+def _job_id_from_reply(reply: object) -> str | None:
+    """The job ID from a submission reply, or None unless it is a nonblank string."""
+    if not isinstance(reply, dict):
+        return None
+    job_id = reply.get("job_id")
+    if not isinstance(job_id, str) or not job_id.strip():
+        return None
+    return job_id
+
+
 class SPN2Client:
     """
     Handles archiving using the authenticated SPN2 API.
@@ -36,7 +46,10 @@ class SPN2Client:
         rate_limit_wait: float,
         api_params: dict[str, str | int] | None = None,
     ) -> str | None:
-        """Submits a capture request to the SPN2 API."""
+        """Submits a capture request to the SPN2 API.
+
+        Returns None when SPN2 accepts the request without a usable job ID.
+        """
         if rate_limit_wait > 0:
             logging.debug("Sleeping for %s seconds", rate_limit_wait)
             time.sleep(rate_limit_wait)
@@ -47,14 +60,14 @@ class SPN2Client:
 
         r = self.session.post(self.SAVE_URL, data=data, timeout=REQUEST_TIMEOUT)
         r.raise_for_status()
-        response_json = r.json()
-        job_id: str | None = response_json.get("job_id")
+        job_id = _job_id_from_reply(r.json())
+        if job_id is None:
+            logging.warning("SPN2 reply for %s has no usable job_id: %s", url_to_archive, r.text)
+            return None
+
         logging.info("Successfully submitted %s, job_id: %s", url_to_archive, job_id)
-
-        if job_id:
-            status_check_url = self.STATUS_URL_TEMPLATE.format(job_id=job_id)
-            logging.debug("Manual status check URL for %s: %s", url_to_archive, status_check_url)
-
+        status_check_url = self.STATUS_URL_TEMPLATE.format(job_id=job_id)
+        logging.debug("Manual status check URL for %s: %s", url_to_archive, status_check_url)
         return job_id
 
     def check_status_batch(self, job_ids: list[str]) -> list[dict[str, Any]]:
