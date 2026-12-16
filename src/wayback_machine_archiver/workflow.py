@@ -3,6 +3,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Literal, TypedDict, TypeGuard
 
 import requests
@@ -113,7 +114,8 @@ STALE_STATUS_WINDOW_SEC = 5
 # Allowed difference between the local clock and the Internet Archive's when
 # comparing a capture timestamp with the submit time.
 CLOCK_SKEW_TOLERANCE_SEC = 60
-# Pause after SPN2 answers a submission with HTTP 429, before the next one.
+# Minimum pause after SPN2 answers a submission with HTTP 429; a longer
+# Retry-After wins.
 RATE_LIMITED_COOLDOWN_SEC = 60
 
 
@@ -148,6 +150,60 @@ class PendingJob(_PendingJobRequired, total=False):
     earlier_archive_url: str
 
 
+def _parse_retry_after(value: str | None) -> float | None:
+    """Seconds requested by a Retry-After header, or None if absent or malformed.
+
+    The header holds either a non-negative integer of seconds or an HTTP date.
+    """
+    if value is None:
+        return None
+    value = value.strip()
+    if value.isascii() and value.isdigit():
+        return float(value)
+    try:
+        retry_at = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if retry_at.tzinfo is None:
+        # parsedate_to_datetime returns a naive value for a "-0000" zone.
+        retry_at = retry_at.replace(tzinfo=timezone.utc)
+    return max(retry_at.timestamp() - time.time(), 0.0)
+
+
+def _rate_limited_cooldown(response: requests.Response) -> float:
+    """Seconds to pause after a 429 on submission.
+
+    The server's Retry-After when it is longer than the cooldown, uncapped,
+    as the HTTP adapter honored it before it stopped retrying submissions.
+    """
+    requested = _parse_retry_after(response.headers.get("Retry-After"))
+    if requested is None:
+        return RATE_LIMITED_COOLDOWN_SEC
+    return max(requested, RATE_LIMITED_COOLDOWN_SEC)
+
+
+def _retry_or_give_up(
+    url: str,
+    urls_to_process: list[str],
+    submission_attempts: dict[str, int],
+    max_retries: int,
+    on_result: ResultCallback,
+) -> str | None:
+    """Re-queue a failed submission, or report it failed after its last attempt."""
+    if submission_attempts[url] < max_retries:
+        logging.warning("Re-queuing %s for another submission attempt.", url)
+        urls_to_process.append(url)
+        return None
+    logging.error("URL %s failed submission %d times, giving up.", url, max_retries)
+    del submission_attempts[url]
+    on_result(
+        ArchiveResult(
+            url=url, status="failed", archive_url=None, error_code="submit_failed", job_id=None
+        )
+    )
+    return "failed"
+
+
 def _submit_next_url(
     urls_to_process: list[str],
     client: SPN2Client,
@@ -167,47 +223,35 @@ def _submit_next_url(
     attempt_num = submission_attempts.get(url, 0) + 1
     submission_attempts[url] = attempt_num
 
-    if attempt_num > max_retries:
-        logging.error("URL %s failed submission %d times, giving up.", url, max_retries)
-        on_result(
-            ArchiveResult(
-                url=url,
-                status="failed",
-                archive_url=None,
-                error_code="submit_failed",
-                job_id=None,
-            )
-        )
-        return "failed"
-
     try:
         logging.info("Submitting %s (attempt %d/%d)...", url, attempt_num, max_retries)
         job_id = client.submit_capture(
             url, rate_limit_wait=rate_limit_in_sec, api_params=api_params
         )
     except requests.exceptions.RequestException as e:
-        logging.warning(
-            "Failed to submit URL %s due to a connection or API error: %s. Re-queuing for another attempt.",
-            url,
-            e,
+        logging.warning("Failed to submit URL %s due to a connection or API error: %s.", url, e)
+        status = _retry_or_give_up(
+            url, urls_to_process, submission_attempts, max_retries, on_result
         )
-        urls_to_process.append(url)
         response = getattr(e, "response", None)
-        if response is not None and response.status_code == 429:
+        # The pause delays the next submission of any URL. A pending job can
+        # still be re-queued by a transient error, so skip it only when no URL
+        # is queued and no job is pending.
+        more_to_submit = bool(urls_to_process or pending_jobs)
+        if response is not None and response.status_code == 429 and more_to_submit:
+            pause = _rate_limited_cooldown(response)
             logging.warning(
-                "SPN2 is rate limiting submissions (HTTP 429). Pausing %d seconds.",
-                RATE_LIMITED_COOLDOWN_SEC,
+                "SPN2 is rate limiting submissions (HTTP 429). Pausing %d seconds.", pause
             )
-            time.sleep(RATE_LIMITED_COOLDOWN_SEC)
-        return None
+            time.sleep(pause)
+        return status
 
     if not job_id:
         logging.warning(
-            "Submission for %s was accepted but no job_id was returned. This can happen under high load or due to rate limits. Re-queuing for another attempt.",
+            "Submission for %s was accepted but no job_id was returned. This can happen under high load or due to rate limits.",
             url,
         )
-        urls_to_process.append(url)
-        return None
+        return _retry_or_give_up(url, urls_to_process, submission_attempts, max_retries, on_result)
 
     pending_jobs[job_id] = {"url": url, "submitted_at": time.time()}
     submission_attempts.pop(url, None)

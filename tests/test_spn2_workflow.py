@@ -1,6 +1,7 @@
 import copy
 import logging
 import time
+from email.utils import formatdate
 from unittest import mock
 
 import pytest
@@ -122,35 +123,6 @@ def test_submit_next_url_no_job_id_requeues_with_penalty():
     assert not pending_jobs
     assert urls_to_process == ["http://example.com"]
     assert submission_attempts["http://example.com"] == 1
-
-
-def test_submit_next_url_gives_up_after_max_retries():
-    """
-    Verify that if a URL has reached its max retry count, it is not
-    re-queued and the submission is not attempted.
-    """
-    mock_client = mock.Mock()
-
-    urls_to_process = ["http://will-fail.com"]
-    pending_jobs = {}
-    # Simulate that the URL has already failed 3 times
-    submission_attempts = {"http://will-fail.com": 3}
-
-    _submit_next_url(
-        urls_to_process,
-        mock_client,
-        pending_jobs,
-        5,
-        submission_attempts,
-        api_params={},
-        max_retries=3,
-    )
-
-    # Assertions
-    mock_client.submit_capture.assert_not_called()
-    assert not pending_jobs
-    assert not urls_to_process, "URL should be consumed but not re-queued"
-    assert submission_attempts == {"http://will-fail.com": 4}, "Attempt count is still updated"
 
 
 def test_submit_next_url_passes_api_params_to_client():
@@ -888,33 +860,6 @@ def test_callback_fires_on_timeout(mock_sleep):
     ]
 
 
-def test_callback_fires_on_submit_failure():
-    """Verify on_result fires 'failed' with error_code 'submit_failed'."""
-    mock_client = mock.Mock()
-    results, callback = _collect_result()
-
-    _submit_next_url(
-        ["http://doomed.com"],
-        mock_client,
-        {},
-        5,
-        {"http://doomed.com": 3},
-        api_params={},
-        max_retries=3,
-        on_result=callback,
-    )
-
-    assert results == [
-        ArchiveResult(
-            url="http://doomed.com",
-            status="failed",
-            archive_url=None,
-            error_code="submit_failed",
-            job_id=None,
-        )
-    ]
-
-
 @mock.patch("wayback_machine_archiver.workflow.time.sleep")
 @mock.patch("wayback_machine_archiver.workflow._poll_pending_jobs")
 @mock.patch("wayback_machine_archiver.workflow._submit_next_url")
@@ -1331,10 +1276,143 @@ def test_error_after_the_stale_window_is_handled(mock_sleep, stale_checks_on):
 # --- Rate limiting ---
 
 
-def _http_error(status_code):
+def _http_error(status_code, retry_after=None):
     response = requests.Response()
     response.status_code = status_code
+    if retry_after is not None:
+        response.headers["Retry-After"] = retry_after
     return requests.exceptions.HTTPError(f"{status_code} error", response=response)
+
+
+NOW = 1_800_000_000.0
+LONG_DELAY = 2 * workflow.RATE_LIMITED_COOLDOWN_SEC
+
+
+@pytest.mark.parametrize(
+    ("retry_after", "expected_pause"),
+    [
+        (None, workflow.RATE_LIMITED_COOLDOWN_SEC),
+        (str(LONG_DELAY), LONG_DELAY),
+        (str(workflow.RATE_LIMITED_COOLDOWN_SEC // 2), workflow.RATE_LIMITED_COOLDOWN_SEC),
+        ("soon", workflow.RATE_LIMITED_COOLDOWN_SEC),
+        (formatdate(NOW + LONG_DELAY, usegmt=True), LONG_DELAY),
+    ],
+    ids=["no-header", "longer-seconds", "shorter-seconds", "malformed", "http-date"],
+)
+@mock.patch("wayback_machine_archiver.workflow.time.time", return_value=NOW)
+@mock.patch("wayback_machine_archiver.workflow.time.sleep")
+def test_rate_limited_submission_pauses_for_retry_after(
+    mock_sleep, _mock_time, retry_after, expected_pause
+):
+    """The pause is the server's Retry-After when longer than the cooldown."""
+    client = mock.Mock()
+    client.submit_capture.side_effect = _http_error(429, retry_after)
+
+    _submit_next_url(["http://a.com"], client, {}, 0, {}, {})
+
+    mock_sleep.assert_called_once_with(expected_pause)
+
+
+SUBMIT_FAILED = ArchiveResult(
+    url="http://a.com", status="failed", archive_url=None, error_code="submit_failed", job_id=None
+)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        {"side_effect": _http_error(429, str(LONG_DELAY))},
+        {"side_effect": _http_error(503)},
+        {"return_value": None},
+    ],
+    ids=["rate-limited", "server-error", "missing-job-id"],
+)
+@mock.patch("wayback_machine_archiver.workflow.time.sleep")
+def test_last_failed_submission_reports_submit_failed_at_once(mock_sleep, failure):
+    """Nothing is left to submit, so the URL fails now instead of after a pause."""
+    client = mock.Mock()
+    client.submit_capture.configure_mock(**failure)
+    urls = ["http://a.com"]
+    attempts = {"http://a.com": 2}
+    results = []
+
+    status = _submit_next_url(
+        urls, client, {}, 0, attempts, {}, max_retries=3, on_result=results.append
+    )
+
+    assert status == "failed"
+    assert results == [SUBMIT_FAILED]
+    assert urls == []
+    assert "http://a.com" not in attempts
+    mock_sleep.assert_not_called()
+
+
+@mock.patch("wayback_machine_archiver.workflow.time.sleep")
+def test_last_rate_limited_submission_still_pauses_other_urls(mock_sleep):
+    """The pause guards the next submission, whichever URL it is."""
+    client = mock.Mock()
+    client.submit_capture.side_effect = _http_error(429, str(LONG_DELAY))
+    urls = ["http://a.com", "http://b.com"]
+    results = []
+
+    _submit_next_url(
+        urls, client, {}, 0, {"http://a.com": 2}, {}, max_retries=3, on_result=results.append
+    )
+
+    assert results == [SUBMIT_FAILED]
+    assert urls == ["http://b.com"]
+    mock_sleep.assert_called_once_with(LONG_DELAY)
+
+
+def test_final_rate_limit_still_delays_a_requeued_pending_job(monkeypatch):
+    """A pending job can return a transient error and be resubmitted after the
+    last queued URL is exhausted, so the pause must outlast the empty queue."""
+    clock = {"now": 0.0}
+    monkeypatch.setattr(workflow.time, "time", lambda: clock["now"])
+    monkeypatch.setattr(
+        workflow.time, "sleep", lambda seconds: clock.update(now=clock["now"] + seconds)
+    )
+    submits = []
+
+    def submit_capture(url, **_kwargs):
+        submits.append((url, clock["now"]))
+        if url == "http://b.com":
+            raise _http_error(429, str(LONG_DELAY))
+        return f"job-a-{len([u for u, _ in submits if u == url])}"
+
+    def check_status_batch(job_ids):
+        b_exhausted = [u for u, _ in submits].count("http://b.com") == 3
+        rows = []
+        for job_id in job_ids:
+            if job_id == "job-a-1" and b_exhausted:
+                rows.append(
+                    {"job_id": job_id, "status": "error", "status_ext": "error:bad-gateway"}
+                )
+            elif job_id == "job-a-2":
+                rows.append({"job_id": job_id, "status": "success", "timestamp": "20250115120000"})
+            else:
+                rows.append({"job_id": job_id, "status": "pending"})
+        return rows
+
+    client = mock.Mock(submit_capture=submit_capture, check_status_batch=check_status_batch)
+
+    assert run_archive_workflow(client, ["http://a.com", "http://b.com"], 0, {}) == (1, 1)
+
+    last_rate_limit = max(t for u, t in submits if u == "http://b.com")
+    resubmit = [t for u, t in submits if u == "http://a.com"][1]
+    assert resubmit - last_rate_limit >= LONG_DELAY
+
+
+@mock.patch("wayback_machine_archiver.workflow.time.sleep")
+def test_repeated_long_rate_limits_pause_between_attempts_only(mock_sleep):
+    client = mock.Mock()
+    client.submit_capture.side_effect = _http_error(429, str(LONG_DELAY))
+
+    success_count, failure_count = run_archive_workflow(client, ["http://a.com"], 0, {})
+
+    assert (success_count, failure_count) == (0, 1)
+    assert client.submit_capture.call_count == 3
+    assert [c.args[0] for c in mock_sleep.call_args_list].count(LONG_DELAY) == 2
 
 
 @mock.patch("wayback_machine_archiver.workflow.time.sleep")
