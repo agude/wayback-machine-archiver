@@ -78,6 +78,24 @@ def _fetch_sitemap_bytes(sitemap_url: str, session: requests.Session) -> bytes:
     return download_remote_sitemap(sitemap_url, session)
 
 
+def _allowed_children(parent_url: str, child_urls: set[str]) -> set[str]:
+    """Drop local children named by a remote parent.
+
+    A remote index is untrusted input; letting it name a file:// child would
+    let any web server choose which local files the archiver reads.
+    """
+    if sitemap_is_local(parent_url):
+        return child_urls
+    rejected = {url for url in child_urls if sitemap_is_local(url)}
+    for url in sorted(rejected):
+        logging.warning(
+            "Remote sitemap index '%s' names local sitemap '%s'. Skipping it.",
+            parent_url,
+            url,
+        )
+    return child_urls - rejected
+
+
 def process_sitemaps(
     sitemap_urls: list[str],
     session: requests.Session,
@@ -85,6 +103,7 @@ def process_sitemaps(
     """
     Given a list of sitemap URLs, downloads/loads them and returns a set of all unique URLs found.
     Recurses into sitemap index files up to MAX_SITEMAP_INDEX_DEPTH levels.
+    Local roots are allowed; only a local index may name a local child.
     """
     all_urls: set[str] = set()
     visited: set[str] = set()
@@ -100,6 +119,7 @@ def process_sitemaps(
             sitemap_xml = _fetch_sitemap_bytes(sitemap_url, session)
             page_urls, child_sitemaps = extract_urls_from_sitemap(sitemap_xml)
             all_urls.update(page_urls)
+            child_sitemaps = _allowed_children(sitemap_url, child_sitemaps)
 
             if child_sitemaps:
                 if depth >= MAX_SITEMAP_INDEX_DEPTH:
