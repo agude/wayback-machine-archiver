@@ -266,3 +266,19 @@ def test_download_remote_sitemap_sets_a_request_timeout():
     download_remote_sitemap("https://example.com/sitemap.xml", session)
 
     session.get.assert_called_once_with("https://example.com/sitemap.xml", timeout=REQUEST_TIMEOUT)
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    ['<?xml version="1.0" encoding="no-such-codec"?>', '<?xml version="1.0" encoding="UTF-32"?>'],
+    ids=["unknown-encoding", "utf32-on-ascii"],
+)
+def test_undecodable_sitemap_counts_as_a_failed_source(requests_mock, session, declaration):
+    bad_url = "https://example.com/bad.xml"
+    good_url = "https://example.com/good.xml"
+    requests_mock.get(bad_url, content=(declaration + "<urlset/>").encode())
+    requests_mock.get(good_url, content=_urlset_xml("https://example.com/good"))
+
+    result = process_sitemaps([bad_url, good_url], session)
+
+    assert result == SitemapScan({"https://example.com/good"}, 1)

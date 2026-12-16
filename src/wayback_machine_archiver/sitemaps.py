@@ -61,8 +61,16 @@ def extract_urls_from_sitemap(sitemap_bytes: bytes) -> tuple[set[str], set[str]]
 
     Returns (page_urls, child_sitemap_urls). For a regular urlset sitemap,
     child_sitemap_urls is empty. For a sitemapindex, page_urls is empty.
+    Raises ParseError for malformed XML or an unusable encoding declaration,
+    and DefusedXmlException for forbidden XML features such as entities.
     """
-    root = ET.fromstring(sitemap_bytes)
+    try:
+        root = ET.fromstring(sitemap_bytes)
+    except DefusedXmlException:
+        raise
+    except (LookupError, ValueError) as e:
+        # expat raises these for an unknown or multi-byte encoding declaration.
+        raise ParseError(f"unusable XML encoding: {e}") from e
     namespace = get_namespace(root)
     loc_nodes = root.findall(f".//{namespace}loc")
     urls = set()

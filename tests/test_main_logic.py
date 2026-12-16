@@ -775,15 +775,23 @@ def test_missing_local_sitemap_fails_the_run(
     assert (code, submitted, records) == (1, [], [])
 
 
+REJECTED_XML = {
+    "entity": '<!DOCTYPE urlset [<!ENTITY x "y">]>' + URLSET.format(""),
+    "unknown-encoding": '<?xml version="1.0" encoding="no-such-codec"?>' + URLSET.format(""),
+    "utf32-on-ascii": '<?xml version="1.0" encoding="UTF-32"?>' + URLSET.format(""),
+}
+
+
+@pytest.mark.parametrize("document", REJECTED_XML.values(), ids=REJECTED_XML.keys())
 def test_rejected_xml_fails_the_run_after_good_sibling(
-    spn2_success, cli_args, mock_credentials, capsys, tmp_path
+    document, spn2_success, cli_args, mock_credentials, capsys, tmp_path
 ):
-    entity_doc = tmp_path / "entity.xml"
-    entity_doc.write_text('<!DOCTYPE urlset [<!ENTITY x "y">]>' + URLSET.format(""))
+    rejected = tmp_path / "rejected.xml"
+    rejected.write_text(document)
     good = _write_sitemap(tmp_path / "good.xml", GOOD_PAGE)
 
     code, submitted, records = _run_main(
-        spn2_success, cli_args, capsys, "--sitemaps", f"file://{entity_doc}", good
+        spn2_success, cli_args, capsys, "--sitemaps", f"file://{rejected}", good
     )
 
     assert code == 1
