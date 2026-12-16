@@ -193,22 +193,13 @@ def _submit_next_url(
 ) -> ArchiveResult | None:
     """
     Pops the next URL, submits it, and adds its job_id to pending_jobs.
-    Returns the URL's failed result once its submissions are exhausted, otherwise None.
-    An HTTP 429 extends cooldown instead of sleeping, so polling can continue.
+    Returns the URL's failed result when its last allowed submission fails,
+    otherwise None. An HTTP 429 extends cooldown instead of sleeping, so
+    polling can continue.
     """
     url = urls_to_process.pop(0)
     attempt_num = submission_attempts.get(url, 0) + 1
     submission_attempts[url] = attempt_num
-
-    if attempt_num > max_retries:
-        logging.error("URL %s failed submission %d times, giving up.", url, max_retries)
-        return ArchiveResult(
-            url=url,
-            status="failed",
-            archive_url=None,
-            error_code="submit_failed",
-            job_id=None,
-        )
 
     try:
         logging.info("Submitting %s (attempt %d/%d)...", url, attempt_num, max_retries)
@@ -216,12 +207,7 @@ def _submit_next_url(
             url, rate_limit_wait=rate_limit_in_sec, api_params=api_params
         )
     except requests.exceptions.RequestException as e:
-        logging.warning(
-            "Failed to submit URL %s due to a connection or API error: %s. Re-queuing for another attempt.",
-            url,
-            e,
-        )
-        urls_to_process.append(url)
+        logging.warning("Failed to submit URL %s due to a connection or API error: %s.", url, e)
         response = getattr(e, "response", None)
         if response is not None and response.status_code == 429:
             pause = _rate_limited_cooldown(response)
@@ -231,33 +217,53 @@ def _submit_next_url(
             )
             if cooldown is not None:
                 cooldown.extend(pause)
-        return None
+        return _retry_or_give_up(url, urls_to_process, submission_attempts, max_retries)
 
     if not job_id:
         logging.warning(
-            "Submission for %s was accepted but no job_id was returned. This can happen under high load or due to rate limits. Re-queuing for another attempt.",
+            "Submission for %s was accepted but no job_id was returned. This can happen under high load or due to rate limits.",
             url,
         )
-        urls_to_process.append(url)
-        return None
+        return _retry_or_give_up(url, urls_to_process, submission_attempts, max_retries)
 
     active_job = pending_jobs.get(job_id)
     if active_job is not None:
         # Overwriting would orphan the first URL: it would never get a result.
         logging.warning(
-            "SPN2 returned job_id %s for %s, but it is still tracking %s. Re-queuing %s.",
+            "SPN2 returned job_id %s for %s, but it is still tracking %s.",
             job_id,
             url,
             active_job["url"],
-            url,
         )
-        urls_to_process.append(url)
-        return None
+        return _retry_or_give_up(url, urls_to_process, submission_attempts, max_retries)
 
     pending_jobs[job_id] = {"url": url, "submitted_at": time.time()}
     submission_attempts.pop(url, None)
 
     return None
+
+
+def _retry_or_give_up(
+    url: str,
+    urls_to_process: list[str],
+    submission_attempts: dict[str, int],
+    max_retries: int,
+) -> ArchiveResult | None:
+    """Re-queue a failed submission, or return its failed result if it was the last allowed."""
+    if submission_attempts[url] < max_retries:
+        logging.warning("Re-queuing %s for another submission attempt.", url)
+        urls_to_process.append(url)
+        return None
+
+    logging.error("URL %s failed submission %d times, giving up.", url, max_retries)
+    del submission_attempts[url]
+    return ArchiveResult(
+        url=url,
+        status="failed",
+        archive_url=None,
+        error_code="submit_failed",
+        job_id=None,
+    )
 
 
 # A pending job's outcome from one poll: a terminal result, or a requeue.

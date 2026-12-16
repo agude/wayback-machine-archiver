@@ -131,35 +131,6 @@ def test_submit_next_url_no_job_id_requeues_with_penalty():
     assert submission_attempts["http://example.com"] == 1
 
 
-def test_submit_next_url_gives_up_after_max_retries():
-    """
-    Verify that if a URL has reached its max retry count, it is not
-    re-queued and the submission is not attempted.
-    """
-    mock_client = mock.Mock()
-
-    urls_to_process = ["http://will-fail.com"]
-    pending_jobs = {}
-    # Simulate that the URL has already failed 3 times
-    submission_attempts = {"http://will-fail.com": 3}
-
-    _submit_next_url(
-        urls_to_process,
-        mock_client,
-        pending_jobs,
-        5,
-        submission_attempts,
-        api_params={},
-        max_retries=3,
-    )
-
-    # Assertions
-    mock_client.submit_capture.assert_not_called()
-    assert not pending_jobs
-    assert not urls_to_process, "URL should be consumed but not re-queued"
-    assert submission_attempts == {"http://will-fail.com": 4}, "Attempt count is still updated"
-
-
 def test_submit_next_url_passes_api_params_to_client():
     """
     Verify that the api_params dictionary is correctly passed to the client's
@@ -465,21 +436,6 @@ def test_workflow_fails_pending_jobs_after_consecutive_poll_failures(virtual_clo
     assert totals == (0, 1)
     assert client.check_status_batch.call_count == MAX_CONSECUTIVE_POLL_FAILURES
     assert f"Polling failed {MAX_CONSECUTIVE_POLL_FAILURES} consecutive times" in caplog.text
-
-
-def test_submit_exhaustion_returns_submit_failed_result():
-    """Verify exhausted submissions produce 'failed' with error_code 'submit_failed'."""
-    result = _submit_next_url(
-        ["http://doomed.com"],
-        mock.Mock(),
-        {},
-        5,
-        {"http://doomed.com": 3},
-        api_params={},
-        max_retries=3,
-    )
-
-    assert result == ArchiveResult("http://doomed.com", "failed", None, "submit_failed", None)
 
 
 # --- Requeue-then-success test ---
@@ -1110,6 +1066,87 @@ def test_cooldown_with_no_pending_jobs_sleeps_until_submission_is_allowed(
     (_, first, sleeps_before_first), (_, second, sleeps_before_second) = client.submissions
     assert second - first == retry_after
     assert virtual_clock.sleeps[sleeps_before_first:sleeps_before_second] == [retry_after]
+
+
+# --- Submission exhaustion ---
+
+
+def _raising(make_error):
+    def submit_capture(*args, **kwargs):
+        raise make_error()
+
+    return submit_capture
+
+
+# Each value configures client.submit_capture to fail one way.
+SUBMISSION_FAILURES = {
+    "rate-limited": {"side_effect": _raising(lambda: _http_error(429, {"Retry-After": "7200"}))},
+    "server-error": {"side_effect": _raising(lambda: _http_error(503))},
+    "connection-error": {
+        "side_effect": _raising(lambda: requests.exceptions.ConnectionError("down"))
+    },
+    "missing-job-id": {"return_value": None},
+    "job-id-of-an-active-job": {"return_value": "job-active"},
+}
+
+
+@pytest.mark.parametrize("failure", SUBMISSION_FAILURES.values(), ids=SUBMISSION_FAILURES.keys())
+def test_last_failed_submission_reports_submit_failed_at_once(virtual_clock, failure):
+    client = mock.Mock()
+    client.submit_capture.configure_mock(**failure)
+    pending_jobs = {"job-active": {"url": "http://other.com", "submitted_at": 0.0}}
+    urls = ["http://doomed.com"]
+    attempts = {}
+    cooldown = workflow.SubmissionCooldown()
+
+    results = [
+        _submit_next_url(urls, client, pending_jobs, 0, attempts, {}, cooldown=cooldown)
+        for _ in range(workflow.MAX_SUBMISSION_ATTEMPTS)
+    ]
+
+    assert results[:-1] == [None] * (workflow.MAX_SUBMISSION_ATTEMPTS - 1)
+    assert results[-1] == ArchiveResult("http://doomed.com", "failed", None, "submit_failed", None)
+    assert client.submit_capture.call_count == workflow.MAX_SUBMISSION_ATTEMPTS
+    assert urls == []
+    assert attempts == {}
+    assert list(pending_jobs) == ["job-active"]
+
+
+def test_last_rate_limited_submission_still_pauses_other_urls(virtual_clock):
+    client = mock.Mock()
+    client.submit_capture.side_effect = _http_error(429, {"Retry-After": "7200"})
+    cooldown = workflow.SubmissionCooldown()
+    attempts = {"http://doomed.com": workflow.MAX_SUBMISSION_ATTEMPTS - 1}
+
+    result = _submit_next_url(["http://doomed.com"], client, {}, 0, attempts, {}, cooldown=cooldown)
+
+    assert result is not None and result.error_code == "submit_failed"
+    assert cooldown.until == virtual_clock.now + 7200
+
+
+def test_repeated_rate_limits_fail_the_url_at_its_last_submission(virtual_clock, busy_loop_guard):
+    """Three 429s with Retry-After 7200: the failure comes at 4 h, not after a third pause."""
+    client = mock.Mock()
+    submitted_at = []
+
+    def submit_capture(url, rate_limit_wait, api_params):
+        submitted_at.append(virtual_clock.now)
+        raise _http_error(429, {"Retry-After": "7200"})
+
+    client.submit_capture.side_effect = submit_capture
+    finished_at = []
+
+    totals = run_archive_workflow(
+        client,
+        ["http://doomed.com"],
+        0,
+        {},
+        on_result=lambda _: finished_at.append(virtual_clock.now),
+    )
+
+    assert totals == (0, 1)
+    assert submitted_at == [0, 7200, 14400]
+    assert finished_at == [14400]
 
 
 # --- Interactions: rate limiting, retries, capacity and timeouts in one run ---
