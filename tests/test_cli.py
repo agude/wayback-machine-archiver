@@ -6,6 +6,7 @@ from unittest import mock
 
 import pytest
 
+from wayback_machine_archiver import __version__
 from wayback_machine_archiver.archiver import _is_valid_url, main
 from wayback_machine_archiver.cli import create_parser
 from wayback_machine_archiver.sitemaps import SitemapScan
@@ -149,11 +150,13 @@ def test_rate_limit_override(
 # --- Tests for credential handling ---
 
 
-def test_version_action_exits(cli_args):
-    """Verify that the --version argument exits the program."""
+def test_version_prints_the_package_version(cli_args, capsys):
     cli_args(["archiver", "--version"])
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit) as exit_info:
         main()
+
+    assert exit_info.value.code == 0
+    assert capsys.readouterr().out == f"archiver {__version__}\n"
 
 
 @mock.patch("wayback_machine_archiver.archiver.logging.error")

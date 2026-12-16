@@ -14,7 +14,7 @@ from wayback_machine_archiver import workflow
 from wayback_machine_archiver.archiver import _write_json_result, main
 from wayback_machine_archiver.clients import SPN2Client
 from wayback_machine_archiver.sitemaps import SitemapScan
-from wayback_machine_archiver.workflow import _NOOP_CALLBACK, ArchiveResult
+from wayback_machine_archiver.workflow import ArchiveResult
 
 
 @pytest.fixture(autouse=True)
@@ -338,31 +338,22 @@ def test_archive_sitemap_also_behavior(
 # --- Tests for --json output ---
 
 
-@mock.patch(
-    "wayback_machine_archiver.archiver.process_sitemaps", return_value=SitemapScan(set(), 0)
-)
-@mock.patch("wayback_machine_archiver.archiver.run_archive_workflow", return_value=(1, 0))
-def test_json_flag_passes_callback(mock_workflow, mock_sitemaps, cli_args, mock_credentials):
-    """Verify that --json passes _write_json_result as the on_result callback."""
-    cli_args(["archiver", "--json", "http://test.com"])
+@mock.patch("wayback_machine_archiver.workflow.time.sleep")
+@mock.patch("wayback_machine_archiver.clients.time.sleep")
+def test_success_without_json_writes_nothing_to_stdout(
+    _mock_client_sleep, _mock_workflow_sleep, cli_args, mock_credentials, requests_mock, capsys
+):
+    requests_mock.post(SPN2Client.SAVE_URL, json={"job_id": TEST_JOB_ID})
+    requests_mock.post(
+        SPN2Client.STATUS_URL,
+        json=[{"status": "success", "job_id": TEST_JOB_ID, "timestamp": TEST_TIMESTAMP}],
+    )
+    cli_args(["archiver", "http://no-json-test.com"])
+
     main()
 
-    call_kwargs = mock_workflow.call_args[1]
-    assert call_kwargs["on_result"] is not None
-    assert callable(call_kwargs["on_result"])
-
-
-@mock.patch(
-    "wayback_machine_archiver.archiver.process_sitemaps", return_value=SitemapScan(set(), 0)
-)
-@mock.patch("wayback_machine_archiver.archiver.run_archive_workflow", return_value=(1, 0))
-def test_no_json_flag_uses_default(mock_workflow, mock_sitemaps, cli_args, mock_credentials):
-    """Verify that without --json, on_result is the module-level no-op."""
-    cli_args(["archiver", "http://test.com"])
-    main()
-
-    call_kwargs = mock_workflow.call_args[1]
-    assert call_kwargs["on_result"] is _NOOP_CALLBACK
+    assert requests_mock.call_count == 2
+    assert capsys.readouterr().out == ""
 
 
 @mock.patch("wayback_machine_archiver.workflow.time.sleep")
