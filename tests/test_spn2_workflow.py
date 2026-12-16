@@ -423,6 +423,19 @@ def test_workflow_emits_one_result_per_url(virtual_clock, row, expected):
     assert totals == ((1, 0) if expected.status == "success" else (0, 1))
 
 
+def test_workflow_leaves_the_callers_url_list_unchanged(virtual_clock):
+    client = mock.Mock()
+    client.submit_capture.side_effect = ["job-a", "job-b"]
+    client.check_status_batch.return_value = [
+        {"job_id": "job-a", "status": "success", "timestamp": "20250101000000"},
+        {"job_id": "job-b", "status": "success", "timestamp": "20250101000000"},
+    ]
+    urls = ["http://a.com", "http://b.com"]
+
+    assert run_archive_workflow(client, urls, 0, {}) == (2, 0)
+    assert urls == ["http://a.com", "http://b.com"]
+
+
 def test_workflow_survives_a_transient_poll_failure(virtual_clock, caplog):
     client = mock.Mock()
     client.submit_capture.return_value = "job"

@@ -549,7 +549,7 @@ def _fail_all_pending(
 
 def run_archive_workflow(
     client: SPN2Client,
-    urls_to_process: list[str],
+    urls: list[str],
     rate_limit_in_sec: float,
     api_params: dict[str, str | int],
     *,
@@ -558,7 +558,9 @@ def run_archive_workflow(
     """Manages the main loop for submitting and polling URLs.
 
     Emits exactly one result per URL and returns (successes, failures).
+    The caller's list is not modified.
     """
+    urls_to_process = list(urls)
     pending_jobs: dict[str, PendingJob] = {}
     submission_attempts: dict[str, int] = {}
     transient_error_retries: dict[str, int] = {}
