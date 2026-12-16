@@ -3,6 +3,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Literal, TypedDict, TypeGuard
 
 import requests
@@ -114,7 +115,10 @@ STALE_STATUS_WINDOW_SEC = 5
 # comparing a capture timestamp with the submit time.
 CLOCK_SKEW_TOLERANCE_SEC = 60
 # Pause after SPN2 answers a submission with HTTP 429, before the next one.
+# A longer Retry-After from the server wins, up to the job timeout: a longer
+# pause would expire every pending job anyway.
 RATE_LIMITED_COOLDOWN_SEC = 60
+MAX_RATE_LIMITED_COOLDOWN_SEC = JOB_TIMEOUT_SEC
 
 
 def _capture_epoch(timestamp: str) -> float:
@@ -131,6 +135,34 @@ def _is_capture_timestamp(value: object) -> TypeGuard[str]:
     except ValueError:
         return False
     return True
+
+
+def _parse_retry_after(value: str | None) -> float | None:
+    """Seconds requested by a Retry-After header, or None if absent or malformed.
+
+    The header holds either a non-negative integer of seconds or an HTTP date.
+    """
+    if value is None:
+        return None
+    value = value.strip()
+    if value.isascii() and value.isdigit():
+        return float(value)
+    try:
+        retry_at = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if retry_at.tzinfo is None:
+        # parsedate_to_datetime returns a naive value for a "-0000" zone.
+        retry_at = retry_at.replace(tzinfo=timezone.utc)
+    return max(retry_at.timestamp() - time.time(), 0.0)
+
+
+def _rate_limited_cooldown(response: requests.Response) -> float:
+    """Seconds to pause after a 429 on submission."""
+    requested = _parse_retry_after(response.headers.get("Retry-After"))
+    if requested is None:
+        return RATE_LIMITED_COOLDOWN_SEC
+    return min(max(requested, RATE_LIMITED_COOLDOWN_SEC), MAX_RATE_LIMITED_COOLDOWN_SEC)
 
 
 class _PendingJobRequired(TypedDict):
@@ -194,11 +226,12 @@ def _submit_next_url(
         urls_to_process.append(url)
         response = getattr(e, "response", None)
         if response is not None and response.status_code == 429:
+            cooldown = _rate_limited_cooldown(response)
             logging.warning(
                 "SPN2 is rate limiting submissions (HTTP 429). Pausing %d seconds.",
-                RATE_LIMITED_COOLDOWN_SEC,
+                cooldown,
             )
-            time.sleep(RATE_LIMITED_COOLDOWN_SEC)
+            time.sleep(cooldown)
         return None
 
     if not job_id:

@@ -1,6 +1,8 @@
 import copy
 import logging
 import time
+from datetime import datetime, timezone
+from email.utils import format_datetime
 from unittest import mock
 
 import pytest
@@ -1331,9 +1333,10 @@ def test_error_after_the_stale_window_is_handled(mock_sleep, stale_checks_on):
 # --- Rate limiting ---
 
 
-def _http_error(status_code):
+def _http_error(status_code, headers=None):
     response = requests.Response()
     response.status_code = status_code
+    response.headers.update(headers or {})
     return requests.exceptions.HTTPError(f"{status_code} error", response=response)
 
 
@@ -1350,6 +1353,48 @@ def test_submit_rate_limited_requeues_and_cools_down(mock_sleep):
     assert urls == ["http://a.com"]
     assert attempts == {"http://a.com": 1}
     mock_sleep.assert_called_once_with(workflow.RATE_LIMITED_COOLDOWN_SEC)
+
+
+COOLDOWN = workflow.RATE_LIMITED_COOLDOWN_SEC
+NOW = 1_800_000_000.0
+
+
+@pytest.mark.parametrize(
+    ("retry_after", "expected_sleep"),
+    [
+        ("abc", COOLDOWN),
+        ("-5", COOLDOWN),
+        ("1.5", COOLDOWN),
+        (str(COOLDOWN - 1), COOLDOWN),
+        (str(COOLDOWN + 1), COOLDOWN + 1),
+        (str(workflow.MAX_RATE_LIMITED_COOLDOWN_SEC + 1), workflow.MAX_RATE_LIMITED_COOLDOWN_SEC),
+        (format_datetime(datetime.fromtimestamp(NOW + 300, timezone.utc), usegmt=True), 300),
+        (format_datetime(datetime.fromtimestamp(NOW - 300, timezone.utc), usegmt=True), COOLDOWN),
+        (
+            format_datetime(datetime.fromtimestamp(NOW + 300, timezone.utc).replace(tzinfo=None)),
+            300,
+        ),
+    ],
+    ids=[
+        "text",
+        "negative",
+        "fraction",
+        "shorter",
+        "longer",
+        "beyond-cap",
+        "future-date",
+        "past-date",
+        "zoneless-date",
+    ],
+)
+def test_submit_rate_limited_honors_retry_after(virtual_clock, retry_after, expected_sleep):
+    virtual_clock.now = NOW
+    client = mock.Mock()
+    client.submit_capture.side_effect = _http_error(429, {"Retry-After": retry_after})
+
+    _submit_next_url(["http://a.com"], client, {}, 0, {}, {})
+
+    assert virtual_clock.sleeps == [expected_sleep]
 
 
 @mock.patch("wayback_machine_archiver.workflow.time.sleep")

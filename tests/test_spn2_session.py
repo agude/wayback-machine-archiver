@@ -5,19 +5,20 @@ workflow, so these tests send real requests through the configured session.
 """
 
 import json
-import sys
 import threading
-import time
 from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
+import urllib3.util.retry
 
-from wayback_machine_archiver.archiver import _create_spn2_session, main
+from wayback_machine_archiver import __version__, workflow
+from wayback_machine_archiver.archiver import USER_AGENT, _create_spn2_session
 from wayback_machine_archiver.clients import SPN2Client
+from wayback_machine_archiver.workflow import RATE_LIMITED_COOLDOWN_SEC, run_archive_workflow
 
-# The workflow's default number of submission attempts per URL.
-SUBMISSION_ATTEMPTS = 3
+JOB_ID = "spn2-loopback"
+CAPTURE_TIMESTAMP = "20261215000000"
 
 # Each handler returns (status code, headers, JSON body) for one request.
 Responder = Callable[[int], tuple[int, dict[str, str], object]]
@@ -26,27 +27,42 @@ Responder = Callable[[int], tuple[int, dict[str, str], object]]
 class LoopbackSPN2:
     """A minimal SPN2 stand-in that scripts responses per endpoint and call."""
 
-    def __init__(self, save: Responder, status: Responder) -> None:
+    def __init__(self, save: Responder, status: Responder, clock) -> None:
         self.responders = {"/save": save, "/save/status": status}
-        self.request_counts = {"/save": 0, "/save/status": 0}
+        self.clock = clock
+        self.requests: dict[str, list[float]] = {"/save": [], "/save/status": []}
 
     def handle(self, path: str) -> tuple[int, dict[str, str], object]:
-        self.request_counts[path] += 1
-        return self.responders[path](self.request_counts[path])
+        self.requests[path].append(self.clock.now)
+        return self.responders[path](len(self.requests[path]))
 
 
 @pytest.fixture
-def no_sleep(monkeypatch) -> None:
-    """Skip workflow pauses and urllib3 backoff; they share time.sleep."""
-    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+def no_stale_window(monkeypatch):
+    """The loopback status reply arrives in the instant of the submit."""
+    monkeypatch.setattr(workflow, "STALE_STATUS_WINDOW_SEC", 0)
+    monkeypatch.setattr(workflow, "CLOCK_SKEW_TOLERANCE_SEC", float("inf"))
 
 
 @pytest.fixture
-def serve(monkeypatch) -> Iterator[Callable[[Responder, Responder], LoopbackSPN2]]:
+def http_retry_sleeps(monkeypatch, virtual_clock) -> list[float]:
+    """Advance the virtual clock for urllib3 backoff instead of sleeping."""
+    sleeps: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        virtual_clock.now += seconds
+
+    monkeypatch.setattr(urllib3.util.retry.time, "sleep", sleep)
+    return sleeps
+
+
+@pytest.fixture
+def serve(monkeypatch, virtual_clock) -> Iterator[Callable[..., LoopbackSPN2]]:
     servers: list[ThreadingHTTPServer] = []
 
     def start(save: Responder, status: Responder) -> LoopbackSPN2:
-        backend = LoopbackSPN2(save, status)
+        backend = LoopbackSPN2(save, status, virtual_clock)
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
@@ -78,34 +94,60 @@ def serve(monkeypatch) -> Iterator[Callable[[Responder, Responder], LoopbackSPN2
         server.server_close()
 
 
-def test_rate_limited_submissions_are_sent_once_per_attempt(serve, no_sleep, monkeypatch):
-    """urllib3 retries a 429 with Retry-After; that multiplied POST /save before."""
-
-    def save(_call: int) -> tuple[int, dict[str, str], object]:
-        return 429, {"Retry-After": "1"}, {"message": "Too many requests"}
-
-    backend = serve(save, lambda _call: (200, {}, []))
-    monkeypatch.setenv("INTERNET_ARCHIVE_ACCESS_KEY", "a")
-    monkeypatch.setenv("INTERNET_ARCHIVE_SECRET_KEY", "s")
-    monkeypatch.setattr(sys, "argv", ["archiver", "--rate-limit-wait", "0", "https://example.com/"])
-
-    with pytest.raises(SystemExit):
-        main()
-
-    assert backend.request_counts["/save"] == SUBMISSION_ATTEMPTS
+def _success_rows(_call: int) -> tuple[int, dict[str, str], object]:
+    row = {"job_id": JOB_ID, "status": "success", "timestamp": CAPTURE_TIMESTAMP}
+    return 200, {}, [row]
 
 
-def test_one_status_call_survives_a_503(serve, no_sleep):
-    """Status polls keep the adapter's retries despite the no-retry /save mount."""
-    row = {"job_id": "spn2-loopback", "status": "success"}
+def _run(urls: list[str]) -> tuple[int, int]:
+    client = SPN2Client(session=_create_spn2_session(), access_key="a", secret_key="s")
+    return run_archive_workflow(client, urls, 0, {})
+
+
+def test_session_identifies_itself():
+    """A python-requests User-Agent got the host flagged as a bot."""
+    session = _create_spn2_session()
+
+    assert session.headers["User-Agent"] == USER_AGENT
+    assert USER_AGENT.startswith(f"wayback-machine-archiver/{__version__} ")
+
+
+@pytest.mark.parametrize(
+    ("retry_after", "expected_delay"),
+    [
+        (None, RATE_LIMITED_COOLDOWN_SEC),
+        (str(2 * RATE_LIMITED_COOLDOWN_SEC), 2 * RATE_LIMITED_COOLDOWN_SEC),
+    ],
+    ids=["no-header", "longer-retry-after"],
+)
+def test_rate_limited_submission_is_sent_once_then_retried_by_the_workflow(
+    retry_after, expected_delay, serve, virtual_clock, http_retry_sleeps, no_stale_window
+):
+    def save(call: int) -> tuple[int, dict[str, str], object]:
+        if call == 1:
+            headers = {"Retry-After": retry_after} if retry_after else {}
+            return 429, headers, {"message": "Too many requests"}
+        return 200, {}, {"job_id": JOB_ID}
+
+    backend = serve(save, _success_rows)
+
+    assert _run(["https://example.com/"]) == (1, 0)
+
+    first_save, second_save = backend.requests["/save"]
+    assert http_retry_sleeps == []
+    assert second_save - first_save == expected_delay
+
+
+def test_one_status_call_survives_a_503(serve, http_retry_sleeps):
+    """The adapter retries the poll; the workflow's own poll retry is not involved."""
 
     def status(call: int) -> tuple[int, dict[str, str], object]:
         if call == 1:
             return 503, {}, {"message": "Service Unavailable"}
-        return 200, {}, [row]
+        return _success_rows(call)
 
-    backend = serve(lambda _call: (200, {}, {"job_id": "spn2-loopback"}), status)
+    backend = serve(lambda _call: (200, {}, {"job_id": JOB_ID}), status)
     client = SPN2Client(session=_create_spn2_session(), access_key="a", secret_key="s")
 
-    assert client.check_status_batch(["spn2-loopback"]) == [row]
-    assert backend.request_counts["/save/status"] == 2
+    assert client.check_status_batch([JOB_ID]) == _success_rows(2)[2]
+    assert len(backend.requests["/save/status"]) == 2

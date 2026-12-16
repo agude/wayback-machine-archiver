@@ -740,14 +740,3 @@ def test_json_with_log_to_file(
     log_contents = log_file.read_text()
     assert url_to_archive in log_contents
     assert SECRET_COOKIE not in log_contents
-
-
-def test_session_identifies_itself():
-    """A python-requests User-Agent got the host flagged as a bot."""
-    from wayback_machine_archiver import __version__
-    from wayback_machine_archiver.archiver import USER_AGENT, _create_spn2_session
-
-    session = _create_spn2_session()
-
-    assert session.headers["User-Agent"] == USER_AGENT
-    assert USER_AGENT.startswith(f"wayback-machine-archiver/{__version__} ")
