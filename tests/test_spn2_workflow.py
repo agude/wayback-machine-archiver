@@ -17,7 +17,9 @@ from wayback_machine_archiver.workflow import (
     ArchiveResult,
     StatusPollError,
     _poll_pending_jobs,
+    _settle,
     _submit_next_url,
+    _Totals,
     run_archive_workflow,
 )
 
@@ -29,6 +31,46 @@ def _no_stale_status_checks(monkeypatch):
     test_stale_* tests cover them with realistic times."""
     monkeypatch.setattr(workflow, "STALE_STATUS_WINDOW_SEC", 0)
     monkeypatch.setattr(workflow, "CLOCK_SKEW_TOLERANCE_SEC", float("inf"))
+
+
+def _poll(
+    client,
+    pending_jobs,
+    transient_error_retries,
+    max_transient_retries,
+    job_timeout_sec,
+    *,
+    on_result=None,
+):
+    """Poll once and settle the outcomes as run_archive_workflow does.
+
+    Returns (successful URLs, failed URLs, requeued URLs).
+    """
+    results = []
+    requeued = []
+
+    def record(result):
+        results.append(result)
+        if on_result is not None:
+            on_result(result)
+
+    outcomes = _poll_pending_jobs(
+        client, pending_jobs, transient_error_retries, max_transient_retries, job_timeout_sec
+    )
+    _settle(outcomes, pending_jobs, requeued, record, _Totals())
+    successful = [r.url for r in results if r.status == "success"]
+    failed = [r.url for r in results if r.status == "failed"]
+    return successful, failed, requeued
+
+
+def _success(job_id, url):
+    return ArchiveResult(
+        url=url,
+        status="success",
+        archive_url=f"https://web.archive.org/web/20250101000000/{url}",
+        error_code=None,
+        job_id=job_id,
+    )
 
 
 # --- Tests for _submit_next_url ---
@@ -208,7 +250,7 @@ def test_poll_uses_batch_and_removes_completed_jobs(mock_sleep):
     }
 
     # --- Provide the new required arguments ---
-    successful, failed, requeued = _poll_pending_jobs(
+    successful, failed, requeued = _poll(
         mock_client,
         pending_jobs,
         transient_error_retries={},
@@ -293,7 +335,7 @@ def test_poll_pending_jobs_handles_errors_intelligently(
 
     with caplog.at_level(logging.WARNING):
         # --- Provide the new required arguments ---
-        successful, failed, requeued = _poll_pending_jobs(
+        successful, failed, requeued = _poll(
             mock_client,
             pending_jobs,
             transient_error_retries={},
@@ -339,10 +381,7 @@ def test_run_archive_workflow_dynamic_polling_is_fast_and_correct(
     # It needs to modify the urls_to_process_list and pending_jobs_dict passed to it
     def submit_side_effect(urls_proc, client_arg, pending_jobs_dict, *args, **kwargs):
         url = urls_proc.pop(0)  # Remove the URL from the list
-        job_id = f"job-{url}"
-        # --- Use the new data structure ---
-        pending_jobs_dict[job_id] = {"url": url, "submitted_at": time.time()}
-        return job_id
+        pending_jobs_dict[f"job-{url}"] = {"url": url, "submitted_at": time.time()}
 
     mock_submit.side_effect = submit_side_effect
 
@@ -353,12 +392,9 @@ def test_run_archive_workflow_dynamic_polling_is_fast_and_correct(
         nonlocal poll_calls
         poll_calls += 1
         if poll_calls <= 3:  # Simulate pending for 3 calls
-            return [], [], []  # No success, no failure, no requeue
+            return {}
         # Simulate success on the 4th call
-        # --- Extract URLs from the new data structure ---
-        successful_urls = [job["url"] for job in pending_jobs_dict.values()]
-        pending_jobs_dict.clear()
-        return successful_urls, [], []
+        return {job_id: _success(job_id, job["url"]) for job_id, job in pending_jobs_dict.items()}
 
     mock_poll.side_effect = poll_side_effect
 
@@ -407,7 +443,7 @@ def test_poll_gives_up_after_max_transient_retries(caplog):
     pending_jobs = {"job-1": {"url": url, "submitted_at": time.time()}}
 
     with caplog.at_level(logging.INFO):
-        successful, failed, requeued = _poll_pending_jobs(
+        successful, failed, requeued = _poll(
             mock_client,
             pending_jobs,
             transient_error_retries,
@@ -438,7 +474,7 @@ def test_poll_fails_job_after_timeout(caplog):
     pending_jobs = {"job-stuck": {"url": url, "submitted_at": stale_timestamp}}
 
     with caplog.at_level(logging.INFO):
-        successful, failed, requeued = _poll_pending_jobs(
+        successful, failed, requeued = _poll(
             mock_client,
             pending_jobs,
             transient_error_retries={},
@@ -479,7 +515,7 @@ def test_poll_skips_unknown_job_ids_from_batch_response(mock_sleep, caplog):
     }
 
     with caplog.at_level(logging.DEBUG):
-        successful, failed, requeued = _poll_pending_jobs(
+        successful, failed, requeued = _poll(
             mock_client,
             pending_jobs,
             transient_error_retries={},
@@ -523,7 +559,7 @@ def test_poll_handles_missing_job_id_field_in_response(mock_sleep, caplog):
     }
 
     with caplog.at_level(logging.DEBUG):
-        successful, failed, requeued = _poll_pending_jobs(
+        successful, failed, requeued = _poll(
             mock_client,
             pending_jobs,
             transient_error_retries={},
@@ -564,7 +600,7 @@ def test_poll_handles_all_unknown_job_ids(mock_sleep, caplog):
     pending_jobs = copy.deepcopy(original_pending)
 
     with caplog.at_level(logging.DEBUG):
-        successful, failed, requeued = _poll_pending_jobs(
+        successful, failed, requeued = _poll(
             mock_client,
             pending_jobs,
             transient_error_retries={},
@@ -639,9 +675,7 @@ def test_workflow_survives_transient_poll_failures(mock_submit, mock_poll, mock_
         call_count += 1
         if call_count == 1:
             raise StatusPollError("blip")
-        successful_urls = [job["url"] for job in pending_jobs_dict.values()]
-        pending_jobs_dict.clear()
-        return successful_urls, [], []
+        return {job_id: _success(job_id, job["url"]) for job_id, job in pending_jobs_dict.items()}
 
     mock_poll.side_effect = poll_side_effect
 
@@ -708,8 +742,7 @@ def test_workflow_caps_in_flight_jobs(mock_submit, mock_poll, mock_sleep):
         nonlocal max_concurrent_seen
         max_concurrent_seen = max(max_concurrent_seen, len(pending_jobs_dict))
         first_key = next(iter(pending_jobs_dict))
-        url = pending_jobs_dict.pop(first_key)["url"]
-        return [url], [], []
+        return {first_key: _success(first_key, pending_jobs_dict[first_key]["url"])}
 
     mock_poll.side_effect = poll_side_effect
 
@@ -739,7 +772,7 @@ def test_callback_fires_on_success(mock_sleep):
     pending_jobs = {"job-1": {"url": "http://a.com", "submitted_at": now}}
     results, callback = _collect_result()
 
-    _poll_pending_jobs(
+    _poll(
         mock_client,
         pending_jobs,
         transient_error_retries={},
@@ -775,7 +808,7 @@ def test_callback_fires_on_permanent_error(mock_sleep):
     pending_jobs = {"job-1": {"url": "http://gone.com", "submitted_at": time.time()}}
     results, callback = _collect_result()
 
-    _poll_pending_jobs(
+    _poll(
         mock_client,
         pending_jobs,
         transient_error_retries={},
@@ -811,7 +844,7 @@ def test_callback_fires_on_transient_exhaustion(mock_sleep):
     pending_jobs = {"job-1": {"url": "http://flaky.com", "submitted_at": time.time()}}
     results, callback = _collect_result()
 
-    _poll_pending_jobs(
+    _poll(
         mock_client,
         pending_jobs,
         transient_error_retries={"http://flaky.com": 3},
@@ -847,7 +880,7 @@ def test_callback_does_not_fire_on_transient_requeue(mock_sleep):
     pending_jobs = {"job-1": {"url": "http://retry.com", "submitted_at": time.time()}}
     results, callback = _collect_result()
 
-    _poll_pending_jobs(
+    _poll(
         mock_client,
         pending_jobs,
         transient_error_retries={},
@@ -871,7 +904,7 @@ def test_callback_fires_on_timeout(mock_sleep):
     pending_jobs = {"job-stuck": {"url": "http://stuck.com", "submitted_at": stale}}
     results, callback = _collect_result()
 
-    _poll_pending_jobs(
+    _poll(
         mock_client,
         pending_jobs,
         transient_error_retries={},
@@ -891,12 +924,10 @@ def test_callback_fires_on_timeout(mock_sleep):
     ]
 
 
-def test_callback_fires_on_submit_failure():
-    """Verify on_result fires 'failed' with error_code 'submit_failed'."""
+def test_submit_exhaustion_returns_submit_failed_result():
+    """Verify exhausted submissions produce 'failed' with error_code 'submit_failed'."""
     mock_client = mock.Mock()
-    results, callback = _collect_result()
-
-    _submit_next_url(
+    result = _submit_next_url(
         ["http://doomed.com"],
         mock_client,
         {},
@@ -904,18 +935,15 @@ def test_callback_fires_on_submit_failure():
         {"http://doomed.com": 3},
         api_params={},
         max_retries=3,
-        on_result=callback,
     )
 
-    assert results == [
-        ArchiveResult(
-            url="http://doomed.com",
-            status="failed",
-            archive_url=None,
-            error_code="submit_failed",
-            job_id=None,
-        )
-    ]
+    assert result == ArchiveResult(
+        url="http://doomed.com",
+        status="failed",
+        archive_url=None,
+        error_code="submit_failed",
+        job_id=None,
+    )
 
 
 @mock.patch("wayback_machine_archiver.workflow.time.sleep")
@@ -1028,10 +1056,34 @@ def test_poll_times_out_job_omitted_from_batch(mock_sleep, batch_statuses):
     pending_jobs = {"job": {"url": url, "submitted_at": time.time() - 60}}
     results = []
 
-    outcome = _poll_pending_jobs(client, pending_jobs, {}, 3, 30, on_result=results.append)
+    outcome = _poll(client, pending_jobs, {}, 3, 30, on_result=results.append)
 
     assert outcome == ([], [url], [])
     assert results == [ArchiveResult(url, "failed", None, "timeout", "job")]
+    assert pending_jobs == {}
+
+
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        (
+            {"status": "success", "timestamp": "20250101000000"},
+            (["https://example.com"], [], []),
+        ),
+        (
+            {"status": "error", "status_ext": "error:job-failed"},
+            ([], [], ["https://example.com"]),
+        ),
+    ],
+    ids=["success", "transient-error"],
+)
+@mock.patch("wayback_machine_archiver.workflow.time.sleep")
+def test_status_in_the_batch_wins_over_the_timeout(mock_sleep, row, expected):
+    client = mock.Mock()
+    client.check_status_batch.return_value = [{"job_id": "job", **row}]
+    pending_jobs = {"job": {"url": "https://example.com", "submitted_at": time.time() - 60}}
+
+    assert _poll(client, pending_jobs, {}, 3, 30) == expected
     assert pending_jobs == {}
 
 
@@ -1072,7 +1124,7 @@ def test_non_string_error_message_preserves_error_code(mock_sleep, message):
     pending_jobs = {"job": {"url": url, "submitted_at": time.time()}}
     results = []
 
-    outcome = _poll_pending_jobs(client, pending_jobs, {}, 3, 30, on_result=results.append)
+    outcome = _poll(client, pending_jobs, {}, 3, 30, on_result=results.append)
 
     assert outcome == ([], [url], [])
     assert results == [ArchiveResult(url, "failed", None, "error:not-found", "job")]
@@ -1089,7 +1141,7 @@ def test_poll_skips_malformed_status_rows(mock_sleep, invalid_row):
     url = "https://example.com"
     pending_jobs = {"job": {"url": url, "submitted_at": time.time()}}
 
-    assert _poll_pending_jobs(client, pending_jobs, {}, 3, 30) == ([url], [], [])
+    assert _poll(client, pending_jobs, {}, 3, 30) == ([url], [], [])
 
 
 @pytest.mark.parametrize("status_ext", [[], {"detail": "unknown"}, 42, False])
@@ -1103,7 +1155,7 @@ def test_poll_normalizes_malformed_error_codes(mock_sleep, status_ext):
     pending_jobs = {"job": {"url": url, "submitted_at": time.time()}}
     results = []
 
-    outcome = _poll_pending_jobs(client, pending_jobs, {}, 3, 30, on_result=results.append)
+    outcome = _poll(client, pending_jobs, {}, 3, 30, on_result=results.append)
 
     assert outcome == ([], [url], [])
     assert results == [ArchiveResult(url, "failed", None, "error:unknown", "job")]
@@ -1122,7 +1174,7 @@ def test_error_without_status_ext_reports_unknown_error(mock_sleep, status_ext_f
     pending_jobs = {"job": {"url": url, "submitted_at": time.time()}}
     results = []
 
-    outcome = _poll_pending_jobs(client, pending_jobs, {}, 3, 30, on_result=results.append)
+    outcome = _poll(client, pending_jobs, {}, 3, 30, on_result=results.append)
 
     assert outcome == ([], [url], [])
     assert results == [ArchiveResult(url, "failed", None, "error:unknown", "job")]
@@ -1164,7 +1216,7 @@ def test_daily_bandwidth_limits_fail_with_a_specific_message(mock_sleep, caplog,
     pending_jobs = {"job": {"url": "http://a.com", "submitted_at": time.time()}}
 
     with caplog.at_level(logging.ERROR):
-        outcome = _poll_pending_jobs(client, pending_jobs, {}, 3, 7200)
+        outcome = _poll(client, pending_jobs, {}, 3, 7200)
 
     assert outcome == ([], ["http://a.com"], [])
     assert PERMANENT_ERROR_MESSAGES[status_ext] in caplog.text
@@ -1191,7 +1243,7 @@ def test_success_without_usable_timestamp_links_to_newest_capture(mock_sleep, ti
     pending_jobs = {"job": {"url": url, "submitted_at": time.time()}}
     results = []
 
-    outcome = _poll_pending_jobs(client, pending_jobs, {}, 3, 30, on_result=results.append)
+    outcome = _poll(client, pending_jobs, {}, 3, 30, on_result=results.append)
 
     assert outcome == ([url], [], [])
     assert results == [
@@ -1230,7 +1282,7 @@ def test_stale_success_with_an_earlier_capture_keeps_the_job_pending(mock_sleep,
     pending_jobs = {"job": {"url": url, "submitted_at": submitted_at}}
     results = []
 
-    outcome = _poll_pending_jobs(client, pending_jobs, {}, 3, 3600, on_result=results.append)
+    outcome = _poll(client, pending_jobs, {}, 3, 3600, on_result=results.append)
 
     assert outcome == ([], [], [])
     assert results == []
@@ -1254,7 +1306,7 @@ def test_stale_success_then_fresh_success_reports_the_fresh_capture(mock_sleep, 
     results = []
 
     for _ in range(3):
-        _poll_pending_jobs(client, pending_jobs, {}, 3, 3600, on_result=results.append)
+        _poll(client, pending_jobs, {}, 3, 3600, on_result=results.append)
 
     assert results == [
         ArchiveResult(url, "success", f"https://web.archive.org/web/{fresh}/{url}", None, "job")
@@ -1277,7 +1329,7 @@ def test_stale_success_that_never_refreshes_reports_the_earlier_capture_at_timeo
     pending_jobs = {"job": {"url": url, "submitted_at": submitted_at}}
     results = []
 
-    outcome = _poll_pending_jobs(client, pending_jobs, {}, 3, 3600, on_result=results.append)
+    outcome = _poll(client, pending_jobs, {}, 3, 3600, on_result=results.append)
 
     assert outcome == ([url], [], [])
     assert results == [
@@ -1295,7 +1347,7 @@ def test_capture_within_clock_skew_of_the_submit_is_fresh(mock_sleep, stale_chec
     ]
     pending_jobs = {"job": {"url": "https://example.com", "submitted_at": submitted_at}}
 
-    outcome = _poll_pending_jobs(client, pending_jobs, {}, 3, 3600)
+    outcome = _poll(client, pending_jobs, {}, 3, 3600)
 
     assert outcome == (["https://example.com"], [], [])
 
@@ -1311,7 +1363,7 @@ def test_stale_error_right_after_submit_is_ignored(mock_sleep, stale_checks_on, 
     pending_jobs = {"job": {"url": "https://example.com", "submitted_at": time.time()}}
     retries = {}
 
-    outcome = _poll_pending_jobs(client, pending_jobs, retries, 3, 3600)
+    outcome = _poll(client, pending_jobs, retries, 3, 3600)
 
     assert outcome == ([], [], [])
     assert "job" in pending_jobs
@@ -1326,7 +1378,7 @@ def test_error_after_the_stale_window_is_handled(mock_sleep, stale_checks_on):
     ]
     pending_jobs = {"job": {"url": "https://example.com", "submitted_at": time.time() - 30}}
 
-    outcome = _poll_pending_jobs(client, pending_jobs, {}, 3, 3600)
+    outcome = _poll(client, pending_jobs, {}, 3, 3600)
 
     assert outcome == ([], [], ["https://example.com"])
 

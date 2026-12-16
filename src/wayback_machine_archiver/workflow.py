@@ -194,11 +194,10 @@ def _submit_next_url(
     api_params: dict[str, str | int],
     *,
     max_retries: int = MAX_SUBMISSION_ATTEMPTS,
-    on_result: ResultCallback = _NOOP_CALLBACK,
-) -> str | None:
+) -> ArchiveResult | None:
     """
     Pops the next URL, submits it, and adds its job_id to pending_jobs.
-    Returns 'failed' on a definitive failure, otherwise None.
+    Returns the URL's failed result once its submissions are exhausted, otherwise None.
     """
     url = urls_to_process.pop(0)
     attempt_num = submission_attempts.get(url, 0) + 1
@@ -206,16 +205,13 @@ def _submit_next_url(
 
     if attempt_num > max_retries:
         logging.error("URL %s failed submission %d times, giving up.", url, max_retries)
-        on_result(
-            ArchiveResult(
-                url=url,
-                status="failed",
-                archive_url=None,
-                error_code="submit_failed",
-                job_id=None,
-            )
+        return ArchiveResult(
+            url=url,
+            status="failed",
+            archive_url=None,
+            error_code="submit_failed",
+            job_id=None,
         )
-        return "failed"
 
     try:
         logging.info("Submitting %s (attempt %d/%d)...", url, attempt_num, max_retries)
@@ -266,6 +262,173 @@ def _submit_next_url(
     return None
 
 
+# A pending job's outcome from one poll: a terminal result, or a requeue.
+Outcome = ArchiveResult | Literal["requeue"]
+REQUEUE: Literal["requeue"] = "requeue"
+
+
+def _decide_success(
+    job_id: str, job: PendingJob, status_data: dict[str, Any]
+) -> ArchiveResult | None:
+    """Result for a success row, or None while it reports an earlier capture."""
+    url = job["url"]
+    timestamp = status_data.get("timestamp")
+    if _is_capture_timestamp(timestamp):
+        archive_url = f"https://web.archive.org/web/{timestamp}/{url}"
+        if _capture_epoch(timestamp) < job["submitted_at"] - CLOCK_SKEW_TOLERANCE_SEC:
+            logging.debug(
+                "Job %s reports an earlier capture (%s); waiting for this submission's result.",
+                job_id,
+                timestamp,
+            )
+            job["earlier_archive_url"] = archive_url
+            return None
+    else:
+        # The capture exists, but SPN2 did not say when. A timestamp-free
+        # Wayback URL resolves to the newest capture of the page.
+        logging.warning(
+            "Success for job %s has no usable capture timestamp (%r). Linking to the newest capture.",
+            job_id,
+            timestamp,
+        )
+        archive_url = f"https://web.archive.org/web/{url}"
+    logging.info("Success for job %s: %s", job_id, archive_url)
+    return ArchiveResult(
+        url=url, status="success", archive_url=archive_url, error_code=None, job_id=job_id
+    )
+
+
+def _decide_error(
+    job_id: str,
+    job: PendingJob,
+    status_data: dict[str, Any],
+    transient_error_retries: dict[str, int],
+    max_transient_retries: int,
+) -> Outcome | None:
+    """Outcome for an error row, or None if the error belongs to an earlier job."""
+    url = job["url"]
+    job_age = time.time() - job["submitted_at"]
+    if job_age < STALE_STATUS_WINDOW_SEC:
+        logging.debug(
+            "Ignoring an error for job %s %.1fs after submission; it belongs to an earlier job with the same ID.",
+            job_id,
+            job_age,
+        )
+        return None
+    # An explicit null, a non-string, or an absent field all mean
+    # SPN2 gave no usable code; the API documentation shows only strings.
+    raw_status_ext = status_data.get("status_ext")
+    status_ext = raw_status_ext if isinstance(raw_status_ext, str) else "error:unknown"
+    api_message = status_data.get("message", "Unknown error")
+
+    if isinstance(api_message, str) and "RecursionError" in api_message:
+        status_ext = "error:recursion-error"
+
+    failed = ArchiveResult(
+        url=url, status="failed", archive_url=None, error_code=status_ext, job_id=job_id
+    )
+    if status_ext not in REQUEUE_ERRORS:
+        helpful_message = PERMANENT_ERROR_MESSAGES.get(
+            status_ext, "An unrecoverable error occurred."
+        )
+        # The API message can echo request fields such as the capture cookie.
+        logging.error("Permanent error for %s: %s (API code: %s)", url, helpful_message, status_ext)
+        return failed
+
+    retry_count = transient_error_retries.get(url, 0) + 1
+    transient_error_retries[url] = retry_count
+    if retry_count > max_transient_retries:
+        logging.error(
+            "URL %s failed with a transient error %d times. Marking as a permanent failure. (API code: %s)",
+            url,
+            max_transient_retries,
+            status_ext,
+        )
+        return failed
+
+    helpful_message = TRANSIENT_ERROR_MESSAGES.get(status_ext, "A transient error occurred.")
+    logging.warning(
+        "Transient error for %s: %s Re-queuing for another attempt (%d/%d). (API code: %s)",
+        url,
+        helpful_message,
+        retry_count,
+        max_transient_retries,
+        status_ext,
+    )
+    return REQUEUE
+
+
+def _decide_row(
+    job_id: str,
+    job: PendingJob,
+    status_data: dict[str, Any],
+    transient_error_retries: dict[str, int],
+    max_transient_retries: int,
+) -> Outcome | None:
+    """Outcome for one status row, or None to leave the job pending.
+
+    May record an earlier capture on the job and spend its transient retry budget.
+    """
+    status = status_data.get("status")
+    if status == "success":
+        return _decide_success(job_id, job, status_data)
+    if status == "error":
+        return _decide_error(
+            job_id, job, status_data, transient_error_retries, max_transient_retries
+        )
+    return None
+
+
+def _pending_job_id(status_data: object, pending_jobs: dict[str, PendingJob]) -> str | None:
+    """The row's job ID if it names a pending job, otherwise None."""
+    # Rows are described, never logged whole: SPN2 can echo request fields.
+    if not isinstance(status_data, dict):
+        logging.debug("Ignoring non-object status row (%s).", type(status_data).__name__)
+        return None
+    job_id = status_data.get("job_id")
+    if not job_id:
+        logging.debug("Ignoring status row without job_id (keys %s).", sorted(status_data))
+        return None
+    if not isinstance(job_id, str):
+        logging.debug("Ignoring status row with a %s job_id.", type(job_id).__name__)
+        return None
+    if job_id not in pending_jobs:
+        logging.debug("Received status for unknown job_id: %s", job_id)
+        return None
+    return job_id
+
+
+def _expired_result(job_id: str, job: PendingJob, job_timeout_sec: float) -> ArchiveResult:
+    """Result for a job that produced no fresh result before the timeout."""
+    url = job["url"]
+    earlier_archive_url = job.get("earlier_archive_url")
+    if earlier_archive_url:
+        # SPN2 never reported a result for this submission, but it did
+        # report an earlier capture of the page. The page is archived.
+        logging.warning(
+            "Job for %s produced no new result in %d seconds. Reporting the earlier capture %s.",
+            url,
+            job_timeout_sec,
+            earlier_archive_url,
+        )
+        return ArchiveResult(
+            url=url,
+            status="success",
+            archive_url=earlier_archive_url,
+            error_code=None,
+            job_id=job_id,
+        )
+
+    logging.error(
+        "Job for %s timed out after being pending for over %d seconds. Marking as failed.",
+        url,
+        job_timeout_sec,
+    )
+    return ArchiveResult(
+        url=url, status="failed", archive_url=None, error_code="timeout", job_id=job_id
+    )
+
+
 def _poll_pending_jobs(
     client: SPN2Client,
     pending_jobs: dict[str, PendingJob],
@@ -274,214 +437,116 @@ def _poll_pending_jobs(
     job_timeout_sec: float,
     *,
     poll_interval_sec: float = 0.2,
-    on_result: ResultCallback = _NOOP_CALLBACK,
-) -> tuple[list[str], list[str], list[str]]:
+) -> dict[str, Outcome]:
     """
     Checks the status of all pending jobs using a single batch request.
-    Returns a tuple of (successful_urls, failed_urls, requeued_urls) for completed jobs.
-    Raises StatusPollError if the request fails; pending_jobs is then unchanged.
+    Returns the outcome of each job that finished or must be requeued, keyed
+    by job ID; jobs still pending are absent. pending_jobs keeps every entry.
+    Raises StatusPollError if the request fails.
     """
-    successful_urls: list[str] = []
-    failed_urls: list[str] = []
-    requeued_urls: list[str] = []
-
-    # Get all job IDs that need to be checked.
     job_ids_to_check = list(pending_jobs.keys())
     if not job_ids_to_check:
-        return [], [], []
+        return {}
 
     try:
         batch_statuses: list[dict[str, Any]] = client.check_status_batch(job_ids_to_check)
     except (requests.RequestException, ValueError) as e:
-        # Only transport and decoding failures count as poll failures. An
-        # error from on_result below must reach the caller unchanged.
+        # Only transport and decoding failures count as poll failures, so an
+        # error from a result callback is never mistaken for one.
         raise StatusPollError(str(e)) from e
 
-    # Rows are described, never logged whole: SPN2 can echo request fields.
+    outcomes: dict[str, Outcome] = {}
     for status_data in batch_statuses:
-        if not isinstance(status_data, dict):
-            logging.debug("Ignoring non-object status row (%s).", type(status_data).__name__)
+        job_id = _pending_job_id(status_data, pending_jobs)
+        if job_id is None or job_id in outcomes:
             continue
-        job_id = status_data.get("job_id")
-        if not job_id:
-            logging.debug("Ignoring status row without job_id (keys %s).", sorted(status_data))
-            continue
-        if not isinstance(job_id, str):
-            logging.debug("Ignoring status row with a %s job_id.", type(job_id).__name__)
-            continue
-        if job_id not in pending_jobs:
-            logging.debug("Received status for unknown job_id: %s", job_id)
-            continue
+        outcome = _decide_row(
+            job_id,
+            pending_jobs[job_id],
+            status_data,
+            transient_error_retries,
+            max_transient_retries,
+        )
+        if outcome is not None:
+            outcomes[job_id] = outcome
 
-        job = pending_jobs[job_id]
-        original_url = job["url"]
-        status = status_data.get("status")
-        job_age = time.time() - job["submitted_at"]
-
-        if status == "success":
-            timestamp = status_data.get("timestamp")
-            if _is_capture_timestamp(timestamp):
-                archive_url = f"https://web.archive.org/web/{timestamp}/{original_url}"
-                if _capture_epoch(timestamp) < job["submitted_at"] - CLOCK_SKEW_TOLERANCE_SEC:
-                    logging.debug(
-                        "Job %s reports an earlier capture (%s); waiting for this submission's result.",
-                        job_id,
-                        timestamp,
-                    )
-                    job["earlier_archive_url"] = archive_url
-                    continue
-            else:
-                # The capture exists, but SPN2 did not say when. A timestamp-free
-                # Wayback URL resolves to the newest capture of the page.
-                logging.warning(
-                    "Success for job %s has no usable capture timestamp (%r). Linking to the newest capture.",
-                    job_id,
-                    timestamp,
-                )
-                archive_url = f"https://web.archive.org/web/{original_url}"
-            logging.info("Success for job %s: %s", job_id, archive_url)
-            on_result(
-                ArchiveResult(
-                    url=original_url,
-                    status="success",
-                    archive_url=archive_url,
-                    error_code=None,
-                    job_id=job_id,
-                )
-            )
-            del pending_jobs[job_id]
-            successful_urls.append(original_url)
-        elif status == "error":
-            if job_age < STALE_STATUS_WINDOW_SEC:
-                logging.debug(
-                    "Ignoring an error for job %s %.1fs after submission; it belongs to an earlier job with the same ID.",
-                    job_id,
-                    job_age,
-                )
-                continue
-            # An explicit null, a non-string, or an absent field all mean
-            # SPN2 gave no usable code; the API documentation shows only strings.
-            raw_status_ext = status_data.get("status_ext")
-            status_ext = raw_status_ext if isinstance(raw_status_ext, str) else "error:unknown"
-            api_message = status_data.get("message", "Unknown error")
-
-            if isinstance(api_message, str) and "RecursionError" in api_message:
-                status_ext = "error:recursion-error"
-
-            if status_ext in REQUEUE_ERRORS:
-                retry_count = transient_error_retries.get(original_url, 0) + 1
-                transient_error_retries[original_url] = retry_count
-
-                if retry_count > max_transient_retries:
-                    logging.error(
-                        "URL %s failed with a transient error %d times. Marking as a permanent failure. (API code: %s)",
-                        original_url,
-                        max_transient_retries,
-                        status_ext,
-                    )
-                    on_result(
-                        ArchiveResult(
-                            url=original_url,
-                            status="failed",
-                            archive_url=None,
-                            error_code=status_ext,
-                            job_id=job_id,
-                        )
-                    )
-                    del pending_jobs[job_id]
-                    failed_urls.append(original_url)
-                else:
-                    helpful_message = TRANSIENT_ERROR_MESSAGES.get(
-                        status_ext, "A transient error occurred."
-                    )
-                    logging.warning(
-                        "Transient error for %s: %s Re-queuing for another attempt (%d/%d). (API code: %s)",
-                        original_url,
-                        helpful_message,
-                        retry_count,
-                        max_transient_retries,
-                        status_ext,
-                    )
-                    del pending_jobs[job_id]
-                    requeued_urls.append(original_url)
-            else:
-                helpful_message = PERMANENT_ERROR_MESSAGES.get(
-                    status_ext, "An unrecoverable error occurred."
-                )
-                # The API message can echo request fields such as the capture cookie.
-                logging.error(
-                    "Permanent error for %s: %s (API code: %s)",
-                    original_url,
-                    helpful_message,
-                    status_ext,
-                )
-                on_result(
-                    ArchiveResult(
-                        url=original_url,
-                        status="failed",
-                        archive_url=None,
-                        error_code=status_ext,
-                        job_id=job_id,
-                    )
-                )
-                del pending_jobs[job_id]
-                failed_urls.append(original_url)
     # A batch can omit pending jobs entirely. Apply the timeout after processing
     # available terminal statuses so those statuses retain precedence.
     now = time.time()
     for job_id in job_ids_to_check:
-        pending = pending_jobs.get(job_id)
-        if pending is None:
+        if job_id in outcomes:
             continue
-        if now - pending["submitted_at"] <= job_timeout_sec:
-            logging.debug("Job %s (%s) is still pending...", job_id, pending["url"])
+        job = pending_jobs[job_id]
+        if now - job["submitted_at"] <= job_timeout_sec:
+            logging.debug("Job %s (%s) is still pending...", job_id, job["url"])
             continue
-
-        url = pending["url"]
-        earlier_archive_url = pending.get("earlier_archive_url")
-        if earlier_archive_url:
-            # SPN2 never reported a result for this submission, but it did
-            # report an earlier capture of the page. The page is archived.
-            logging.warning(
-                "Job for %s produced no new result in %d seconds. Reporting the earlier capture %s.",
-                url,
-                job_timeout_sec,
-                earlier_archive_url,
-            )
-            on_result(
-                ArchiveResult(
-                    url=url,
-                    status="success",
-                    archive_url=earlier_archive_url,
-                    error_code=None,
-                    job_id=job_id,
-                )
-            )
-            del pending_jobs[job_id]
-            successful_urls.append(url)
-            continue
-
-        logging.error(
-            "Job for %s timed out after being pending for over %d seconds. Marking as failed.",
-            url,
-            job_timeout_sec,
-        )
-        on_result(
-            ArchiveResult(
-                url=url,
-                status="failed",
-                archive_url=None,
-                error_code="timeout",
-                job_id=job_id,
-            )
-        )
-        del pending_jobs[job_id]
-        failed_urls.append(url)
+        outcomes[job_id] = _expired_result(job_id, job, job_timeout_sec)
 
     # A short sleep after each batch poll to be nice to the API.
     time.sleep(poll_interval_sec)
 
-    return successful_urls, failed_urls, requeued_urls
+    return outcomes
+
+
+@dataclass
+class _Totals:
+    successes: int = 0
+    failures: int = 0
+
+
+def _finish(
+    result: ArchiveResult,
+    pending_jobs: dict[str, PendingJob],
+    on_result: ResultCallback,
+    totals: _Totals,
+) -> None:
+    """Remove the result's pending job, if it has one, then emit and count the result."""
+    if result.job_id is not None:
+        del pending_jobs[result.job_id]
+    on_result(result)
+    if result.status == "success":
+        totals.successes += 1
+    else:
+        totals.failures += 1
+
+
+def _settle(
+    outcomes: dict[str, Outcome],
+    pending_jobs: dict[str, PendingJob],
+    urls_to_process: list[str],
+    on_result: ResultCallback,
+    totals: _Totals,
+) -> None:
+    """Apply one poll's outcomes: finish terminal jobs and requeue the rest."""
+    requeued_count = 0
+    for job_id, outcome in outcomes.items():
+        if isinstance(outcome, ArchiveResult):
+            _finish(outcome, pending_jobs, on_result, totals)
+        else:
+            urls_to_process.append(pending_jobs.pop(job_id)["url"])
+            requeued_count += 1
+    if requeued_count:
+        logging.info("Re-queued %d URLs due to transient API errors.", requeued_count)
+
+
+def _fail_all_pending(
+    pending_jobs: dict[str, PendingJob], on_result: ResultCallback, totals: _Totals
+) -> None:
+    """Finish every pending job as a poll failure."""
+    logging.error(
+        "Polling failed %d consecutive times. Marking all %d pending jobs as failed.",
+        MAX_CONSECUTIVE_POLL_FAILURES,
+        len(pending_jobs),
+    )
+    for job_id, job in list(pending_jobs.items()):
+        result = ArchiveResult(
+            url=job["url"],
+            status="failed",
+            archive_url=None,
+            error_code="poll_failure",
+            job_id=job_id,
+        )
+        _finish(result, pending_jobs, on_result, totals)
 
 
 def run_archive_workflow(
@@ -492,15 +557,17 @@ def run_archive_workflow(
     *,
     on_result: ResultCallback = _NOOP_CALLBACK,
 ) -> tuple[int, int]:
-    """Manages the main loop for submitting and polling URLs."""
+    """Manages the main loop for submitting and polling URLs.
+
+    Emits exactly one result per URL and returns (successes, failures).
+    """
     pending_jobs: dict[str, PendingJob] = {}
     submission_attempts: dict[str, int] = {}
     transient_error_retries: dict[str, int] = {}
     consecutive_poll_failures = 0
+    totals = _Totals()
 
     total_urls = len(urls_to_process)
-    success_count = 0
-    failure_count = 0
     polling_wait_time = INITIAL_POLLING_WAIT
 
     logging.info(
@@ -510,28 +577,26 @@ def run_archive_workflow(
 
     while urls_to_process or pending_jobs:
         if urls_to_process and len(pending_jobs) < MAX_PENDING_JOBS:
-            status = _submit_next_url(
+            exhausted = _submit_next_url(
                 urls_to_process,
                 client,
                 pending_jobs,
                 rate_limit_in_sec,
                 submission_attempts,
                 api_params,
-                on_result=on_result,
             )
-            if status == "failed":
-                failure_count += 1
+            if exhausted is not None:
+                _finish(exhausted, pending_jobs, on_result, totals)
             polling_wait_time = INITIAL_POLLING_WAIT
 
         if pending_jobs:
             try:
-                successful, failed, requeued = _poll_pending_jobs(
+                outcomes = _poll_pending_jobs(
                     client,
                     pending_jobs,
                     transient_error_retries,
                     MAX_TRANSIENT_RETRIES,
                     JOB_TIMEOUT_SEC,
-                    on_result=on_result,
                 )
             except StatusPollError as e:
                 consecutive_poll_failures += 1
@@ -542,23 +607,7 @@ def run_archive_workflow(
                     e,
                 )
                 if consecutive_poll_failures >= MAX_CONSECUTIVE_POLL_FAILURES:
-                    logging.error(
-                        "Polling failed %d consecutive times. Marking all %d pending jobs as failed.",
-                        MAX_CONSECUTIVE_POLL_FAILURES,
-                        len(pending_jobs),
-                    )
-                    for job_id, job in pending_jobs.items():
-                        on_result(
-                            ArchiveResult(
-                                url=job["url"],
-                                status="failed",
-                                archive_url=None,
-                                error_code="poll_failure",
-                                job_id=job_id,
-                            )
-                        )
-                    failure_count += len(pending_jobs)
-                    pending_jobs.clear()
+                    _fail_all_pending(pending_jobs, on_result, totals)
                     consecutive_poll_failures = 0
                 else:
                     time.sleep(polling_wait_time)
@@ -569,11 +618,7 @@ def run_archive_workflow(
                 continue
 
             consecutive_poll_failures = 0
-            success_count += len(successful)
-            failure_count += len(failed)
-            if requeued:
-                urls_to_process.extend(requeued)
-                logging.info("Re-queued %d URLs due to transient API errors.", len(requeued))
+            _settle(outcomes, pending_jobs, urls_to_process, on_result, totals)
 
         if pending_jobs and (not urls_to_process or len(pending_jobs) >= MAX_PENDING_JOBS):
             logging.info(
@@ -590,8 +635,8 @@ def run_archive_workflow(
     logging.info("--------------------------------------------------")
     logging.info("Archive workflow complete.")
     logging.info("Total URLs processed: %d", total_urls)
-    logging.info("Successful captures: %d", success_count)
-    logging.info("Failed captures: %d", failure_count)
+    logging.info("Successful captures: %d", totals.successes)
+    logging.info("Failed captures: %d", totals.failures)
     logging.info("--------------------------------------------------")
 
-    return success_count, failure_count
+    return totals.successes, totals.failures
