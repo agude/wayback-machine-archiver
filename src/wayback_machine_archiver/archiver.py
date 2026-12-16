@@ -207,7 +207,9 @@ def main() -> None:
         format="%(asctime)s %(levelname)s %(message)s",
         datefmt="%Y-%m-%dT%H:%M:%S%z",
     )
-    load_dotenv()
+    # Explicit path: implicit discovery starts from the calling module, not the
+    # working directory the README documents. Environment values still win.
+    load_dotenv(Path.cwd() / ".env")
 
     access_key, secret_key = _load_credentials()
     rate_limit = _enforce_rate_limit(args.rate_limit_in_sec)
