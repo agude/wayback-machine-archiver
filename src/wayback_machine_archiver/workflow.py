@@ -166,6 +166,10 @@ def _rate_limited_cooldown(response: requests.Response) -> float:
     return min(max(requested, RATE_LIMITED_COOLDOWN_SEC), MAX_RATE_LIMITED_COOLDOWN_SEC)
 
 
+class StatusPollError(Exception):
+    """The batch status request failed before any pending job changed."""
+
+
 class _PendingJobRequired(TypedDict):
     url: str
     submitted_at: float
@@ -275,6 +279,7 @@ def _poll_pending_jobs(
     """
     Checks the status of all pending jobs using a single batch request.
     Returns a tuple of (successful_urls, failed_urls, requeued_urls) for completed jobs.
+    Raises StatusPollError if the request fails; pending_jobs is then unchanged.
     """
     successful_urls: list[str] = []
     failed_urls: list[str] = []
@@ -285,7 +290,12 @@ def _poll_pending_jobs(
     if not job_ids_to_check:
         return [], [], []
 
-    batch_statuses: list[dict[str, Any]] = client.check_status_batch(job_ids_to_check)
+    try:
+        batch_statuses: list[dict[str, Any]] = client.check_status_batch(job_ids_to_check)
+    except (requests.RequestException, ValueError) as e:
+        # Only transport and decoding failures count as poll failures. An
+        # error from on_result below must reach the caller unchanged.
+        raise StatusPollError(str(e)) from e
 
     # Rows are described, never logged whole: SPN2 can echo request fields.
     for status_data in batch_statuses:
@@ -523,7 +533,7 @@ def run_archive_workflow(
                     JOB_TIMEOUT_SEC,
                     on_result=on_result,
                 )
-            except (requests.RequestException, ValueError) as e:
+            except StatusPollError as e:
                 consecutive_poll_failures += 1
                 logging.warning(
                     "Poll request failed (%d/%d consecutive failures): %s",

@@ -15,6 +15,7 @@ from wayback_machine_archiver.workflow import (
     PERMANENT_ERROR_MESSAGES,
     TRANSIENT_ERROR_MESSAGES,
     ArchiveResult,
+    StatusPollError,
     _poll_pending_jobs,
     _submit_next_url,
     run_archive_workflow,
@@ -590,8 +591,8 @@ def test_poll_handles_all_unknown_job_ids(mock_sleep, caplog):
 @mock.patch("wayback_machine_archiver.workflow.time.sleep")
 def test_poll_exception_propagates_to_caller(mock_sleep):
     """
-    Verify that _poll_pending_jobs lets RequestException propagate
-    instead of catching it and clearing all jobs.
+    Verify that _poll_pending_jobs reports a failed status request as
+    StatusPollError instead of catching it and clearing all jobs.
     """
     mock_client = mock.Mock()
     mock_client.check_status_batch.side_effect = requests.exceptions.ConnectionError("network down")
@@ -602,7 +603,7 @@ def test_poll_exception_propagates_to_caller(mock_sleep):
         "job-2": {"url": "http://b.com", "submitted_at": now},
     }
 
-    with pytest.raises(requests.exceptions.ConnectionError):
+    with pytest.raises(StatusPollError):
         _poll_pending_jobs(
             mock_client,
             pending_jobs,
@@ -637,7 +638,7 @@ def test_workflow_survives_transient_poll_failures(mock_submit, mock_poll, mock_
         nonlocal call_count
         call_count += 1
         if call_count == 1:
-            raise requests.exceptions.ConnectionError("blip")
+            raise StatusPollError("blip")
         successful_urls = [job["url"] for job in pending_jobs_dict.values()]
         pending_jobs_dict.clear()
         return successful_urls, [], []
@@ -671,7 +672,7 @@ def test_workflow_fails_all_after_max_consecutive_poll_failures(
 
     mock_submit.side_effect = submit_side_effect
 
-    mock_poll.side_effect = requests.exceptions.ConnectionError("persistent failure")
+    mock_poll.side_effect = StatusPollError("persistent failure")
 
     with caplog.at_level(logging.ERROR):
         run_archive_workflow(mock_client, ["http://a.com"], 0, {})
@@ -930,7 +931,7 @@ def test_callback_fires_on_poll_failure_bailout(mock_submit, mock_poll, mock_sle
         return
 
     mock_submit.side_effect = submit_side_effect
-    mock_poll.side_effect = requests.exceptions.ConnectionError("persistent failure")
+    mock_poll.side_effect = StatusPollError("persistent failure")
 
     results, callback = _collect_result()
 
@@ -1489,3 +1490,30 @@ def test_job_id_reused_after_completion_is_accepted():
 
     assert pending_jobs["spn2-shared"]["url"] == "https://a.com"
     assert urls == []
+
+
+# --- Output failures are not poll failures ---
+
+
+def test_callback_error_propagates_without_repoll_or_duplicate_callback():
+    client = mock.Mock()
+    client.submit_capture.side_effect = ["job-a", "job-b"]
+    both_succeeded = [
+        {"job_id": job_id, "status": "success", "timestamp": "20261215000000"}
+        for job_id in ("job-a", "job-b")
+    ]
+    # The first poll, after job-a's submit, reports nothing; the second, after
+    # job-b's submit, reports both successes in one batch.
+    client.check_status_batch.side_effect = [[], both_succeeded]
+    delivered = []
+
+    def on_result(result):
+        delivered.append(result.url)
+        if result.url == "https://b.com" and delivered.count("https://b.com") == 1:
+            raise ValueError("output sink failed")
+
+    with mock.patch.object(workflow.time, "sleep"), pytest.raises(ValueError, match="output sink"):
+        run_archive_workflow(client, ["https://a.com", "https://b.com"], 0, {}, on_result=on_result)
+
+    assert delivered == ["https://a.com", "https://b.com"]
+    assert client.check_status_batch.call_count == 2
