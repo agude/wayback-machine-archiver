@@ -4,6 +4,23 @@ import logging
 from . import __version__
 from .sitemaps import LOCAL_PREFIX
 
+# SPN2's documented range for js_behavior_timeout, in seconds.
+JS_TIMEOUT_MIN = 0
+JS_TIMEOUT_MAX = 30
+
+
+def _js_timeout(value: str) -> int:
+    """argparse type for --js-behavior-timeout: an integer in SPN2's range."""
+    try:
+        seconds = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"must be an integer, got {value!r}") from None
+    if not JS_TIMEOUT_MIN <= seconds <= JS_TIMEOUT_MAX:
+        raise argparse.ArgumentTypeError(
+            f"must be between {JS_TIMEOUT_MIN} and {JS_TIMEOUT_MAX} seconds, got {seconds}"
+        )
+    return seconds
+
 
 def _non_empty(value: str) -> str:
     """argparse type that rejects an empty or whitespace-only value."""
@@ -130,7 +147,7 @@ def create_parser() -> argparse.ArgumentParser:
     )
     api_group.add_argument(
         "--js-behavior-timeout",
-        type=int,
+        type=_js_timeout,
         metavar="<seconds>",
         help="Runs JS code for <N> seconds after page load to trigger dynamic content. Defaults to 5, max is 30. Use 0 to disable for static pages.",
     )

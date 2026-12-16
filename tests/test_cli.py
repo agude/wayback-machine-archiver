@@ -8,7 +8,7 @@ import pytest
 
 from wayback_machine_archiver import __version__
 from wayback_machine_archiver.archiver import _is_valid_url, main
-from wayback_machine_archiver.cli import create_parser
+from wayback_machine_archiver.cli import JS_TIMEOUT_MAX, JS_TIMEOUT_MIN, create_parser
 from wayback_machine_archiver.sitemaps import SitemapScan
 
 # Test constants
@@ -305,3 +305,47 @@ def test_api_string_options_reject_empty_values(flag, value, capsys):
     with pytest.raises(SystemExit):
         parser.parse_args(["http://example.com", flag, value])
     assert "must not be empty" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        ([], None),
+        (["--js-behavior-timeout", str(JS_TIMEOUT_MIN)], JS_TIMEOUT_MIN),
+        (["--js-behavior-timeout", str(JS_TIMEOUT_MAX)], JS_TIMEOUT_MAX),
+    ],
+    ids=["omitted", "minimum", "maximum"],
+)
+def test_js_behavior_timeout_accepts_its_documented_range(argv, expected):
+    args = create_parser().parse_args(["http://example.com", *argv])
+
+    assert args.js_behavior_timeout == expected
+
+
+@pytest.mark.parametrize("value", [JS_TIMEOUT_MIN - 1, JS_TIMEOUT_MAX + 1])
+def test_js_behavior_timeout_rejects_values_outside_its_range(value, capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        create_parser().parse_args(["http://example.com", "--js-behavior-timeout", str(value)])
+
+    assert exit_info.value.code == 2
+    assert "--js-behavior-timeout" in capsys.readouterr().err
+
+
+def test_explicit_zero_js_behavior_timeout_reaches_the_post_body(
+    cli_args, mock_credentials, requests_mock, virtual_clock
+):
+    from urllib.parse import parse_qs
+
+    from wayback_machine_archiver.clients import SPN2Client
+
+    requests_mock.post(SPN2Client.SAVE_URL, json={"job_id": "job"})
+    requests_mock.post(
+        SPN2Client.STATUS_URL,
+        json=[{"status": "success", "job_id": "job", "timestamp": "20261215000000"}],
+    )
+    cli_args(["archiver", "--js-behavior-timeout", "0", "http://example.com"])
+
+    main()
+
+    submit_form = parse_qs(requests_mock.request_history[0].text)
+    assert submit_form["js_behavior_timeout"] == ["0"]
