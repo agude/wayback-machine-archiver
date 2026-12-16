@@ -456,6 +456,8 @@ def test_poll_gives_up_after_max_transient_retries(caplog):
     assert not requeued, "URL should not have been re-queued"
     assert failed == [url], "URL should have been marked as failed"
     assert "Marking as a permanent failure" in caplog.text
+    # Three retries plus the failed final attempt make four failures.
+    assert f"transient error {max_retries + 1} times" in caplog.text
 
 
 def test_poll_fails_job_after_timeout(caplog):

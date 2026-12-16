@@ -24,7 +24,6 @@ from wayback_machine_archiver.workflow import (
     MAX_CONSECUTIVE_POLL_FAILURES,
     MAX_TRANSIENT_RETRIES,
     PERMANENT_ERROR_MESSAGES,
-    REQUEUE_ERRORS,
     TRANSIENT_ERROR_MESSAGES,
     ArchiveResult,
     run_archive_workflow,
@@ -50,8 +49,22 @@ def _job_id(url: str) -> str:
 
 UNKNOWN_CODE = "error:not-a-documented-code"
 
-TRANSIENT_CODES = sorted(REQUEUE_ERRORS)
-PERMANENT_CODES = [*sorted(PERMANENT_ERROR_MESSAGES), UNKNOWN_CODE]
+# Independent of the production tables, so dropping a real mapping fails the
+# reference-model comparison instead of changing the model along with it.
+TRANSIENT_CODES = [
+    "error:bad-gateway",
+    "error:job-failed",
+    "error:recursion-error",
+    "error:service-unavailable",
+    "error:user-session-limit",
+]
+PERMANENT_CODES = [
+    "error:blocked",
+    "error:max-daily-bandwidth",
+    "error:not-found",
+    "error:too-many-daily-captures",
+    UNKNOWN_CODE,
+]
 
 
 # ---------------------------------------------------------------------------
@@ -143,7 +156,7 @@ def reference(script: UrlScript, *, stale_success_seen: bool = False) -> Expecte
             return Expected("failed", "timeout", submit_calls, accepted)
 
         code = _effective_code(terminal)
-        if code in REQUEUE_ERRORS:
+        if code in TRANSIENT_CODES:
             transient_seen += 1
             if transient_seen > MAX_TRANSIENT_RETRIES:
                 return Expected("failed", code, submit_calls, accepted)
@@ -484,14 +497,12 @@ def test_poll_give_up_reports_every_url_once(scripts, lead_in, virtual_clock):
 # ---------------------------------------------------------------------------
 
 
-def test_transient_codes_all_have_messages():
-    assert set(TRANSIENT_ERROR_MESSAGES) == REQUEUE_ERRORS
-
-
 def test_transient_and_permanent_codes_are_disjoint():
-    assert not REQUEUE_ERRORS & set(PERMANENT_ERROR_MESSAGES)
+    assert not set(TRANSIENT_ERROR_MESSAGES) & set(PERMANENT_ERROR_MESSAGES)
 
 
-@pytest.mark.parametrize("code", sorted(REQUEUE_ERRORS | set(PERMANENT_ERROR_MESSAGES)))
+@pytest.mark.parametrize(
+    "code", sorted(set(TRANSIENT_ERROR_MESSAGES) | set(PERMANENT_ERROR_MESSAGES))
+)
 def test_error_codes_are_well_formed(code):
     assert re.fullmatch(r"error:[a-z0-9]+(-[a-z0-9]+)*", code)

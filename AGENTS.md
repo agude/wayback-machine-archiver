@@ -50,7 +50,7 @@ Interleaved submit-and-poll:
 3. Re-queue transient errors, subject to retry limits.
 4. Mark permanent errors as failed.
 
-The classifications live in `workflow.py` as `REQUEUE_ERRORS` and
+The classifications live in `workflow.py` as `TRANSIENT_ERROR_MESSAGES` and
 `PERMANENT_ERROR_MESSAGES`.
 
 ## Versioning

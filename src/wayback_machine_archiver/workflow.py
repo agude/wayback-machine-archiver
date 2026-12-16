@@ -26,30 +26,8 @@ ResultCallback = Callable[[ArchiveResult], None]
 def _NOOP_CALLBACK(_result: ArchiveResult) -> None: ...
 
 
-# A set of transient errors that suggest a retry might be successful.
-REQUEUE_ERRORS = {
-    "error:bad-gateway",
-    "error:bandwidth-limit-exceeded",
-    "error:browsing-timeout",
-    "error:cannot-fetch",
-    "error:capture-location-error",
-    "error:celery",
-    "error:gateway-timeout",
-    "error:internal-server-error",
-    "error:invalid-server-response",
-    "error:job-failed",
-    "error:no-browsers-available",
-    "error:protocol-error",
-    "error:proxy-error",
-    "error:read-timeout",
-    "error:recursion-error",
-    "error:service-unavailable",
-    "error:soft-time-limit-exceeded",
-    "error:too-many-requests",
-    "error:user-session-limit",
-}
-
-# A map of transient error codes to user-friendly, explanatory messages.
+# Transient error codes, which suggest a retry might succeed, mapped to
+# user-friendly explanations. Membership decides whether a job is requeued.
 TRANSIENT_ERROR_MESSAGES = {
     "error:bad-gateway": "The server reported a temporary upstream issue (Bad Gateway).",
     "error:bandwidth-limit-exceeded": "The target server has exceeded its bandwidth limit.",
@@ -327,7 +305,7 @@ def _decide_error(
     failed = ArchiveResult(
         url=url, status="failed", archive_url=None, error_code=status_ext, job_id=job_id
     )
-    if status_ext not in REQUEUE_ERRORS:
+    if status_ext not in TRANSIENT_ERROR_MESSAGES:
         helpful_message = PERMANENT_ERROR_MESSAGES.get(
             status_ext, "An unrecoverable error occurred."
         )
@@ -341,12 +319,12 @@ def _decide_error(
         logging.error(
             "URL %s failed with a transient error %d times. Marking as a permanent failure. (API code: %s)",
             url,
-            max_transient_retries,
+            retry_count,
             status_ext,
         )
         return failed
 
-    helpful_message = TRANSIENT_ERROR_MESSAGES.get(status_ext, "A transient error occurred.")
+    helpful_message = TRANSIENT_ERROR_MESSAGES[status_ext]
     logging.warning(
         "Transient error for %s: %s Re-queuing for another attempt (%d/%d). (API code: %s)",
         url,
