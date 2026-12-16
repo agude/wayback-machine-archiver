@@ -4,7 +4,7 @@ import contextlib
 import json
 import logging
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 import pytest
@@ -382,90 +382,44 @@ def test_json_end_to_end(
 # --- Tests for _write_json_result ---
 
 
-def test_write_json_result_success(capsys):
-    """Verify _write_json_result produces valid JSONL with correct keys for success."""
-    before = datetime.now(timezone.utc)
-    _write_json_result(
+JSON_RECORD_KEYS = ["url", "job_id", "status", "archive_url", "error_code", "recorded_at"]
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
         ArchiveResult(
             url="http://example.com",
             status="success",
             archive_url="https://web.archive.org/web/20250101000000/http://example.com",
             error_code=None,
             job_id="job-abc",
-        )
-    )
-
-    captured = capsys.readouterr()
-    record = json.loads(captured.out.strip())
-    assert record["url"] == "http://example.com"
-    assert record["job_id"] == "job-abc"
-    assert record["status"] == "success"
-    assert record["archive_url"] == "https://web.archive.org/web/20250101000000/http://example.com"
-    assert record["error_code"] is None
-    recorded = datetime.fromisoformat(record["recorded_at"])
-    assert before <= recorded <= datetime.now(timezone.utc)
-
-
-def test_write_json_result_failure(capsys):
-    """Verify _write_json_result serializes null archive_url and error_code for failures."""
+        ),
+        ArchiveResult("http://gone.com", "failed", None, "error:not-found", "job-xyz"),
+        ArchiveResult("http://doomed.com", "failed", None, "submit_failed", None),
+    ],
+    ids=["success", "failed-with-job", "failed-without-job"],
+)
+def test_write_json_result_emits_one_jsonl_record(capsys, result):
     before = datetime.now(timezone.utc)
-    _write_json_result(
-        ArchiveResult(
-            url="http://gone.com",
-            status="failed",
-            archive_url=None,
-            error_code="error:not-found",
-            job_id="job-xyz",
-        )
-    )
 
-    captured = capsys.readouterr()
-    record = json.loads(captured.out.strip())
-    assert record["url"] == "http://gone.com"
-    assert record["job_id"] == "job-xyz"
-    assert record["status"] == "failed"
-    assert record["archive_url"] is None
-    assert record["error_code"] == "error:not-found"
+    _write_json_result(result)
+
+    out = capsys.readouterr().out
+    assert out.endswith("\n")
+    assert out.count("\n") == 1
+    record = json.loads(out)
+    assert list(record) == JSON_RECORD_KEYS
+    assert {key: record[key] for key in JSON_RECORD_KEYS[:-1]} == {
+        "url": result.url,
+        "job_id": result.job_id,
+        "status": result.status,
+        "archive_url": result.archive_url,
+        "error_code": result.error_code,
+    }
     recorded = datetime.fromisoformat(record["recorded_at"])
+    assert recorded.utcoffset() == timedelta(0)
     assert before <= recorded <= datetime.now(timezone.utc)
-
-
-def test_write_json_result_timeout(capsys):
-    """Verify _write_json_result handles timeout as a failure with error_code."""
-    _write_json_result(
-        ArchiveResult(
-            url="http://slow.com",
-            status="failed",
-            archive_url=None,
-            error_code="timeout",
-            job_id="job-stuck",
-        )
-    )
-
-    captured = capsys.readouterr()
-    record = json.loads(captured.out.strip())
-    assert record["status"] == "failed"
-    assert record["archive_url"] is None
-    assert record["error_code"] == "timeout"
-    assert record["job_id"] == "job-stuck"
-
-
-def test_write_json_result_no_job_id(capsys):
-    """Verify _write_json_result handles null job_id for submit failures."""
-    _write_json_result(
-        ArchiveResult(
-            url="http://doomed.com",
-            status="failed",
-            archive_url=None,
-            error_code="submit_failed",
-            job_id=None,
-        )
-    )
-
-    captured = capsys.readouterr()
-    record = json.loads(captured.out.strip())
-    assert record["job_id"] is None
-    assert record["status"] == "failed"
 
 
 # --- End-to-end test for failure JSON output ---
