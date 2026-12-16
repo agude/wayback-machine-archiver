@@ -180,7 +180,9 @@ def _gather_urls(args: argparse.Namespace) -> GatheredUrls:
 
 def _read_url_file(path: str) -> set[str]:
     """Read one URL per line, ignoring blank lines."""
-    with Path(path).open(encoding="utf-8") as f:
+    # utf-8-sig drops the byte-order mark some editors write; without it the
+    # first URL would start with U+FEFF and fail validation.
+    with Path(path).open(encoding="utf-8-sig") as f:
         return {line.strip() for line in f if line.strip()}
 
 

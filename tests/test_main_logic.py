@@ -718,6 +718,20 @@ def test_empty_sitemap_is_not_a_failure(spn2_success, cli_args, mock_credentials
     assert (code, submitted, records) == (0, [], [])
 
 
+def test_url_file_with_byte_order_mark_keeps_its_first_url(
+    spn2_success, cli_args, mock_credentials, capsys, tmp_path
+):
+    """Windows editors save UTF-8 with a byte-order mark before the first line."""
+    url_file = tmp_path / "urls.txt"
+    url_file.write_text(f"{GOOD_PAGE}\n", encoding="utf-8-sig")
+
+    code, submitted, records = _run_main(spn2_success, cli_args, capsys, "--file", str(url_file))
+
+    assert code == 0
+    assert submitted == [GOOD_PAGE]
+    assert [(r["url"], r["status"]) for r in records] == [(GOOD_PAGE, "success")]
+
+
 def test_missing_url_list_fails_the_run(spn2_success, cli_args, mock_credentials, capsys, tmp_path):
     code, submitted, records = _run_main(
         spn2_success, cli_args, capsys, "--file", str(tmp_path / "nope.txt"), GOOD_PAGE
