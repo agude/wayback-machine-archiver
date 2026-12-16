@@ -167,7 +167,7 @@ def create_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         dest="json_output",
-        help="Emits one JSONL line to stdout per URL result. Logs are written to stderr and can be suppressed with --log WARNING. Pipe to a file for persistence: archiver --json ... > results.jsonl",
+        help="Emits one JSONL line to stdout per URL result. Logs are written to stderr. Pipe to a file for persistence: archiver --json ... > results.jsonl",
     )
 
     return parser
