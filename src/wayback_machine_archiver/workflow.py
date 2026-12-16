@@ -93,11 +93,9 @@ STALE_STATUS_WINDOW_SEC = 5
 # Allowed difference between the local clock and the Internet Archive's when
 # comparing a capture timestamp with the submit time.
 CLOCK_SKEW_TOLERANCE_SEC = 60
-# Pause after SPN2 answers a submission with HTTP 429, before the next one.
-# A longer Retry-After from the server wins, up to the job timeout: a longer
-# pause would expire every pending job anyway.
+# Minimum pause in submissions after SPN2 answers one with HTTP 429. A longer
+# Retry-After from the server wins. Polling continues during the pause.
 RATE_LIMITED_COOLDOWN_SEC = 60
-MAX_RATE_LIMITED_COOLDOWN_SEC = JOB_TIMEOUT_SEC
 
 
 def _capture_epoch(timestamp: str) -> float:
@@ -141,7 +139,26 @@ def _rate_limited_cooldown(response: requests.Response) -> float:
     requested = _parse_retry_after(response.headers.get("Retry-After"))
     if requested is None:
         return RATE_LIMITED_COOLDOWN_SEC
-    return min(max(requested, RATE_LIMITED_COOLDOWN_SEC), MAX_RATE_LIMITED_COOLDOWN_SEC)
+    return max(requested, RATE_LIMITED_COOLDOWN_SEC)
+
+
+@dataclass
+class SubmissionCooldown:
+    """The earliest time the next submission may be sent.
+
+    Only submissions wait for it; status polling keeps its own schedule.
+    """
+
+    until: float = 0.0
+
+    def remaining(self) -> float:
+        return max(self.until - time.time(), 0.0)
+
+    def is_active(self) -> bool:
+        return self.remaining() > 0
+
+    def extend(self, seconds: float) -> None:
+        self.until = max(self.until, time.time() + seconds)
 
 
 class StatusPollError(Exception):
@@ -172,10 +189,12 @@ def _submit_next_url(
     api_params: dict[str, str | int],
     *,
     max_retries: int = MAX_SUBMISSION_ATTEMPTS,
+    cooldown: SubmissionCooldown | None = None,
 ) -> ArchiveResult | None:
     """
     Pops the next URL, submits it, and adds its job_id to pending_jobs.
     Returns the URL's failed result once its submissions are exhausted, otherwise None.
+    An HTTP 429 extends cooldown instead of sleeping, so polling can continue.
     """
     url = urls_to_process.pop(0)
     attempt_num = submission_attempts.get(url, 0) + 1
@@ -205,12 +224,13 @@ def _submit_next_url(
         urls_to_process.append(url)
         response = getattr(e, "response", None)
         if response is not None and response.status_code == 429:
-            cooldown = _rate_limited_cooldown(response)
+            pause = _rate_limited_cooldown(response)
             logging.warning(
-                "SPN2 is rate limiting submissions (HTTP 429). Pausing %d seconds.",
-                cooldown,
+                "SPN2 is rate limiting submissions (HTTP 429). Pausing submissions for %d seconds; polling continues.",
+                pause,
             )
-            time.sleep(cooldown)
+            if cooldown is not None:
+                cooldown.extend(pause)
         return None
 
     if not job_id:
@@ -544,6 +564,7 @@ def run_archive_workflow(
     transient_error_retries: dict[str, int] = {}
     consecutive_poll_failures = 0
     totals = _Totals()
+    cooldown = SubmissionCooldown()
 
     total_urls = len(urls_to_process)
     polling_wait_time = INITIAL_POLLING_WAIT
@@ -554,7 +575,7 @@ def run_archive_workflow(
     )
 
     while urls_to_process or pending_jobs:
-        if urls_to_process and len(pending_jobs) < MAX_PENDING_JOBS:
+        if urls_to_process and len(pending_jobs) < MAX_PENDING_JOBS and not cooldown.is_active():
             exhausted = _submit_next_url(
                 urls_to_process,
                 client,
@@ -562,6 +583,7 @@ def run_archive_workflow(
                 rate_limit_in_sec,
                 submission_attempts,
                 api_params,
+                cooldown=cooldown,
             )
             if exhausted is not None:
                 _finish(exhausted, pending_jobs, on_result, totals)
@@ -598,13 +620,27 @@ def run_archive_workflow(
             consecutive_poll_failures = 0
             _settle(outcomes, pending_jobs, urls_to_process, on_result, totals)
 
-        if pending_jobs and (not urls_to_process or len(pending_jobs) >= MAX_PENDING_JOBS):
+        if not pending_jobs:
+            if urls_to_process and cooldown.is_active():
+                logging.info(
+                    "No captures pending; next submission allowed in %d seconds.",
+                    cooldown.remaining(),
+                )
+                time.sleep(cooldown.remaining())
+            continue
+
+        submission_blocked = not urls_to_process or len(pending_jobs) >= MAX_PENDING_JOBS
+        if submission_blocked or cooldown.is_active():
+            wait: float = polling_wait_time
+            if not submission_blocked:
+                # Only the cooldown holds back the next submission; wake for it.
+                wait = min(wait, cooldown.remaining())
             logging.info(
                 "%d captures remaining, starting next polling cycle in %d seconds...",
                 len(pending_jobs),
-                polling_wait_time,
+                wait,
             )
-            time.sleep(polling_wait_time)
+            time.sleep(wait)
             # Increase wait time for the next cycle
             polling_wait_time = min(
                 int(polling_wait_time * POLLING_BACKOFF_FACTOR), MAX_POLLING_WAIT

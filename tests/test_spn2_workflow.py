@@ -1395,19 +1395,20 @@ def _http_error(status_code, headers=None):
     return requests.exceptions.HTTPError(f"{status_code} error", response=response)
 
 
-@mock.patch("wayback_machine_archiver.workflow.time.sleep")
-def test_submit_rate_limited_requeues_and_cools_down(mock_sleep):
+def test_submit_rate_limited_requeues_and_starts_a_cooldown_without_sleeping(virtual_clock):
     client = mock.Mock()
     client.submit_capture.side_effect = _http_error(429)
     urls = ["http://a.com"]
     attempts = {}
+    cooldown = workflow.SubmissionCooldown()
 
-    status = _submit_next_url(urls, client, {}, 0, attempts, {})
+    status = _submit_next_url(urls, client, {}, 0, attempts, {}, cooldown=cooldown)
 
     assert status is None
     assert urls == ["http://a.com"]
     assert attempts == {"http://a.com": 1}
-    mock_sleep.assert_called_once_with(workflow.RATE_LIMITED_COOLDOWN_SEC)
+    assert cooldown.until == workflow.RATE_LIMITED_COOLDOWN_SEC
+    assert virtual_clock.sleeps == []
 
 
 COOLDOWN = workflow.RATE_LIMITED_COOLDOWN_SEC
@@ -1415,14 +1416,14 @@ NOW = 1_800_000_000.0
 
 
 @pytest.mark.parametrize(
-    ("retry_after", "expected_sleep"),
+    ("retry_after", "expected_pause"),
     [
         ("abc", COOLDOWN),
         ("-5", COOLDOWN),
         ("1.5", COOLDOWN),
         (str(COOLDOWN - 1), COOLDOWN),
         (str(COOLDOWN + 1), COOLDOWN + 1),
-        (str(workflow.MAX_RATE_LIMITED_COOLDOWN_SEC + 1), workflow.MAX_RATE_LIMITED_COOLDOWN_SEC),
+        (str(2 * workflow.JOB_TIMEOUT_SEC), 2 * workflow.JOB_TIMEOUT_SEC),
         (format_datetime(datetime.fromtimestamp(NOW + 300, timezone.utc), usegmt=True), 300),
         (format_datetime(datetime.fromtimestamp(NOW - 300, timezone.utc), usegmt=True), COOLDOWN),
         (
@@ -1436,20 +1437,21 @@ NOW = 1_800_000_000.0
         "fraction",
         "shorter",
         "longer",
-        "beyond-cap",
+        "beyond-job-timeout",
         "future-date",
         "past-date",
         "zoneless-date",
     ],
 )
-def test_submit_rate_limited_honors_retry_after(virtual_clock, retry_after, expected_sleep):
+def test_submit_rate_limited_honors_retry_after(virtual_clock, retry_after, expected_pause):
     virtual_clock.now = NOW
     client = mock.Mock()
     client.submit_capture.side_effect = _http_error(429, {"Retry-After": retry_after})
+    cooldown = workflow.SubmissionCooldown()
 
-    _submit_next_url(["http://a.com"], client, {}, 0, {}, {})
+    _submit_next_url(["http://a.com"], client, {}, 0, {}, {}, cooldown=cooldown)
 
-    assert virtual_clock.sleeps == [expected_sleep]
+    assert cooldown.until == NOW + expected_pause
 
 
 @mock.patch("wayback_machine_archiver.workflow.time.sleep")
@@ -1606,3 +1608,102 @@ def test_representative_error_responses_are_retried_or_failed(status_ext, messag
     assert client.submit_capture.call_count == submissions
     assert totals == (0, 1)
     assert results == [ArchiveResult("https://example.com", "failed", None, status_ext, "spn2-job")]
+
+
+# --- Submission cooldown runs alongside polling ---
+
+
+class _CooldownClient:
+    """Scripted SPN2 client on the virtual clock.
+
+    The first submission of rate_limited_url gets HTTP 429 with Retry-After.
+    Every other submission is accepted. A job reports success once the clock
+    reaches its URL's ready time, and is pending before that.
+    """
+
+    def __init__(self, clock, rate_limited_url, retry_after, ready_at):
+        self.clock = clock
+        self.rate_limited_url = rate_limited_url
+        self.retry_after = retry_after
+        self.ready_at = ready_at
+        self.submissions = []  # (url, time, sleeps so far)
+
+    def submit_capture(self, url, rate_limit_wait, api_params):
+        self.submissions.append((url, self.clock.now, len(self.clock.sleeps)))
+        if url == self.rate_limited_url and len(self.submissions_of(url)) == 1:
+            raise _http_error(429, {"Retry-After": str(self.retry_after)})
+        return f"job-{url}"
+
+    def submissions_of(self, url):
+        return [entry for entry in self.submissions if entry[0] == url]
+
+    def check_status_batch(self, job_ids):
+        rows = []
+        for job_id in job_ids:
+            url = job_id.removeprefix("job-")
+            if self.clock.now >= self.ready_at.get(url, 0):
+                rows.append({"job_id": job_id, "status": "success", "timestamp": "20261215000000"})
+            else:
+                rows.append({"job_id": job_id, "status": "pending"})
+        return rows
+
+
+@pytest.mark.parametrize(
+    "retry_after",
+    [10 * workflow.RATE_LIMITED_COOLDOWN_SEC, 2 * workflow.JOB_TIMEOUT_SEC],
+    ids=["within-job-timeout", "beyond-job-timeout"],
+)
+def test_pending_job_finishes_during_another_urls_submission_cooldown(virtual_clock, retry_after):
+    client = _CooldownClient(
+        virtual_clock, "https://b.com", retry_after, ready_at={"https://a.com": 100}
+    )
+    finished_at = {}
+
+    def on_result(result):
+        finished_at[result.url] = (result.status, virtual_clock.now)
+
+    totals = run_archive_workflow(
+        client, ["https://a.com", "https://b.com"], 0, {}, on_result=on_result
+    )
+
+    assert totals == (2, 0)
+    status_a, time_a = finished_at["https://a.com"]
+    assert status_a == "success"
+    assert time_a < retry_after
+    (_, first_b, _), (_, second_b, _) = client.submissions_of("https://b.com")
+    assert second_b - first_b >= retry_after
+
+
+@pytest.fixture
+def busy_loop_guard(monkeypatch, virtual_clock):
+    """Fail, instead of hanging, if the workflow spins without sleeping."""
+    from types import SimpleNamespace
+
+    reads_since_sleep = 0
+
+    def read_clock():
+        nonlocal reads_since_sleep
+        reads_since_sleep += 1
+        if reads_since_sleep > 1000:
+            raise AssertionError("workflow read the clock 1000 times without sleeping")
+        return virtual_clock.now
+
+    def sleep(seconds):
+        nonlocal reads_since_sleep
+        reads_since_sleep = 0
+        virtual_clock.sleep(seconds)
+
+    monkeypatch.setattr(workflow, "time", SimpleNamespace(time=read_clock, sleep=sleep))
+
+
+def test_cooldown_with_no_pending_jobs_sleeps_until_submission_is_allowed(
+    virtual_clock, busy_loop_guard
+):
+    retry_after = 10 * workflow.RATE_LIMITED_COOLDOWN_SEC
+    client = _CooldownClient(virtual_clock, "https://a.com", retry_after, ready_at={})
+
+    assert run_archive_workflow(client, ["https://a.com"], 0, {}) == (1, 0)
+
+    (_, first, sleeps_before_first), (_, second, sleeps_before_second) = client.submissions
+    assert second - first == retry_after
+    assert virtual_clock.sleeps[sleeps_before_first:sleeps_before_second] == [retry_after]
